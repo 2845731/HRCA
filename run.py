@@ -6,12 +6,12 @@ import hashlib
 
 sys.dont_write_bytecode = True
 
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import json
 import multiprocessing
+import multiprocessing.connection
 import os
 from pathlib import Path
 import re
@@ -126,6 +126,148 @@ def _run_one_locked(case_dir, folder, config, handle, progress_channel=None, ses
     return result
 
 
+class _WorkerProcessCrashed(RuntimeError):
+    """案例子进程未正常回传结果即异常退出（如原生扩展崩溃或被系统终止）。"""
+
+    def __init__(self, exitcode):
+        self.exitcode = exitcode
+        super().__init__(f"案例子进程异常终止 (exitcode={exitcode})")
+
+
+class _WorkerRemoteError(RuntimeError):
+    """子进程在 run_one 外层抛出 Python 异常（如会话失效或案例锁冲突）。"""
+
+    def __init__(self, error_type, message):
+        self.error_type = error_type
+        self.message = message
+        super().__init__(f"{error_type}: {message}")
+
+
+def _worker_entry(result_conn, case_dir, folder, config, handle, progress_channel, session_id):
+    """独立案例子进程入口：通过私有管道回传结果，单案例原生崩溃不波及同批其他案例。"""
+    try:
+        row = run_one(case_dir, folder, config, handle, progress_channel, session_id)
+        result_conn.send(("ok", row))
+    except BaseException as error:
+        try:
+            result_conn.send(("err", type(error).__name__, redact(str(error))))
+        except Exception:
+            pass
+    finally:
+        try:
+            result_conn.close()
+        except Exception:
+            pass
+
+
+class _CaseJob:
+    """单个隔离案例子进程及其私有结果管道。"""
+
+    def __init__(self, proc, conn, name, handle):
+        self.proc = proc
+        self.conn = conn
+        self.name = name
+        self.handle = handle
+        self._payload = None
+        self._has_payload = False
+        self._closed = False
+
+    def _close_conn(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except OSError:
+                pass
+            self.conn = None
+
+    def try_collect(self):
+        if not self._has_payload and self.conn is not None:
+            try:
+                if self.conn.poll(0):
+                    self._payload = self.conn.recv()
+                    self._has_payload = True
+            except (EOFError, OSError):
+                # 对端写句柄已关闭（常见于子进程刚崩溃），关闭读端避免 wait 忙等。
+                self._close_conn()
+        if self._has_payload or not self.proc.is_alive():
+            if not self._has_payload and self.conn is not None:
+                try:
+                    if self.conn.poll(0):
+                        self._payload = self.conn.recv()
+                        self._has_payload = True
+                except (EOFError, OSError):
+                    self._close_conn()
+            self.close()
+            return True
+        return False
+
+    def result(self):
+        if self._has_payload:
+            if self._payload[0] == "ok":
+                return self._payload[1]
+            _, err_type, err_msg = self._payload
+            raise _WorkerRemoteError(err_type, err_msg)
+        raise _WorkerProcessCrashed(self.proc.exitcode)
+
+    def waitables(self):
+        handles = []
+        if not self._has_payload and self.conn is not None:
+            handles.append(self.conn)
+        handles.append(self.proc.sentinel)
+        return handles
+
+    def close(self, *, terminate=False):
+        if self._closed:
+            return
+        self._closed = True
+        self._close_conn()
+        if terminate and self.proc.is_alive():
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+        try:
+            self.proc.join(timeout=5 if terminate else 30)
+            if self.proc.is_alive():
+                try:
+                    self.proc.terminate()
+                except OSError:
+                    pass
+                self.proc.join(timeout=5)
+        except (OSError, AssertionError):
+            pass
+
+
+def _submit_isolated_case(ctx, case_dir, folder, config, handle, progress_channel, session_id):
+    parent_conn, child_conn = ctx.Pipe(duplex=False)
+    proc = ctx.Process(
+        target=_worker_entry,
+        args=(child_conn, case_dir, folder, config, handle, progress_channel, session_id),
+    )
+    try:
+        proc.start()
+    except BaseException:
+        child_conn.close()
+        parent_conn.close()
+        raise
+    child_conn.close()
+    return _CaseJob(proc, parent_conn, case_dir.name, handle)
+
+
+def _wait_jobs(jobs, timeout=0.25):
+    if not jobs:
+        return []
+    waitables = []
+    for job in jobs:
+        waitables.extend(job.waitables())
+    if waitables:
+        try:
+            multiprocessing.connection.wait(waitables, timeout=timeout)
+        except OSError:
+            pass
+    return [job for job in list(jobs) if job.try_collect()]
+
+
 def _run_cases(config, dataset_root, run_dir, names, report, progress):
     """进程间只传短小的进度摘要；主进程边等案例边打印，不等整例调查结束。"""
     from batch_resume import case_lock
@@ -133,72 +275,95 @@ def _run_cases(config, dataset_root, run_dir, names, report, progress):
     jobs, next_index, stop = {}, 0, False
     consecutive_filesystem_errors = 0
     previous_filesystem_error = None
+    consecutive_worker_crashes = 0
     session_id = "initial_" + uuid.uuid4().hex
     ctx = multiprocessing.get_context("spawn")
-    # put 返回时事件已经入队，收到案例的最终结果后可以先输出剩余进展，再打印结案。
-    with (
-        ctx.Manager() as manager,
-        ProcessPoolExecutor(max_workers=config.case_workers, max_tasks_per_child=1, mp_context=ctx) as pool,
-    ):
+    # 每个案例使用独立子进程；单案例原生崩溃仅标记该案例失败，不终止同批其他健康案例。
+    with ctx.Manager() as manager:
         channel = manager.Queue()
-        while jobs or (next_index < len(names) and not stop):
-            dispatched = False
-            while not stop and next_index < len(names) and len(jobs) < config.case_workers:
-                name = names[next_index]
-                handle = f"case_{next_index + 1:04d}"
-                with case_lock(run_dir, handle):
-                    _upsert_case(report, {"case": name, "case_handle": handle, "status": "running",
-                                          "has_answer": False, "session_id": session_id})
-                    report["not_started"] = len(names) - next_index - 1
-                    save_json(run_dir / "summary.json", report)
-                    future = pool.submit(
-                        run_one, dataset_root / "cases" / name, run_dir / name, config, handle, channel, session_id
-                    )
-                jobs[future] = (name, handle)
-                next_index += 1
-                report["not_started"] = len(names) - next_index
-                progress.show("batch_case_start", case_handle=handle, detail=name)
-                dispatched = True
-            if dispatched:
-                progress.bar(sum(row.get("status") != "running" for row in report["cases"]), len(jobs), report["not_started"])
+        try:
+            while jobs or (next_index < len(names) and not stop):
+                dispatched = False
+                while not stop and next_index < len(names) and len(jobs) < config.case_workers:
+                    name = names[next_index]
+                    handle = f"case_{next_index + 1:04d}"
+                    with case_lock(run_dir, handle):
+                        _upsert_case(report, {"case": name, "case_handle": handle, "status": "running",
+                                              "has_answer": False, "session_id": session_id})
+                        report["not_started"] = len(names) - next_index - 1
+                        save_json(run_dir / "summary.json", report)
+                        job = _submit_isolated_case(
+                            ctx, dataset_root / "cases" / name, run_dir / name, config, handle, channel, session_id
+                        )
+                    jobs[job] = (name, handle)
+                    next_index += 1
+                    report["not_started"] = len(names) - next_index
+                    progress.show("batch_case_start", case_handle=handle, detail=name)
+                    dispatched = True
+                if dispatched:
+                    progress.bar(sum(row.get("status") != "running" for row in report["cases"]), len(jobs), report["not_started"])
 
-            finished = wait(jobs, timeout=0.25, return_when=FIRST_COMPLETED).done
-            progress.drain(channel)
-            for future in finished:
-                name, handle = jobs.pop(future)
-                try:
-                    row = future.result()
-                except Exception as error:
-                    row = {
-                        "case": name,
-                        "case_handle": handle,
-                        "status": "technical_failure",
-                        "has_answer": False,
-                        "error": redact(f"{type(error).__name__}: {error}"),
-                        "stop_batch": True,
-                    }
-                    save_json(run_dir / name / "run_manifest.json", row)
-                _upsert_case(report, row)
-                fs_error = row.get("filesystem_error")
-                consecutive_filesystem_errors = (consecutive_filesystem_errors + 1 if fs_error and fs_error == previous_filesystem_error else int(bool(fs_error)))
-                previous_filesystem_error = fs_error
-                if consecutive_filesystem_errors >= 2:
-                    row["stop_batch"] = True
-                    row["error"] = (row.get("error", "") + "；连续两个案例发生同类文件系统错误，停止派发")
-                stop = stop or row.get("stop_batch", False)
-                answer = "已生成正式答案" if row["has_answer"] else "未生成正式答案"
-                why = row.get("completion_reason") or row.get("error", "")
-                progress.show(
-                    "batch_case_end",
-                    case_handle=handle,
-                    status=row["status"],
-                    elapsed_seconds=row.get("run_elapsed_seconds"),
-                    detail=f"{answer}；{why}",
-                )
-                save_json(run_dir / "summary.json", report)
-            if finished:
-                progress.bar(sum(row.get("status") != "running" for row in report["cases"]), len(jobs), report["not_started"])
-            progress.heartbeat()
+                finished = _wait_jobs(jobs, timeout=0.25)
+                progress.drain(channel)
+                for job in finished:
+                    name, handle = jobs.pop(job)
+                    try:
+                        row = job.result()
+                    except _WorkerProcessCrashed as error:
+                        row = {
+                            "case": name,
+                            "case_handle": handle,
+                            "status": "technical_failure",
+                            "has_answer": False,
+                            "error": redact(f"WorkerProcessCrashed: {error}"),
+                            "worker_crashed": True,
+                            "stop_batch": False,
+                        }
+                        filesystem_path(run_dir / name).mkdir(parents=True, exist_ok=True)
+                        save_json(run_dir / name / "run_manifest.json", row)
+                        save_json(run_dir / name / "process.json", {"status": row["status"], "has_answer": False})
+                    except Exception as error:
+                        err_text = str(error) if isinstance(error, _WorkerRemoteError) else f"{type(error).__name__}: {error}"
+                        row = {
+                            "case": name,
+                            "case_handle": handle,
+                            "status": "technical_failure",
+                            "has_answer": False,
+                            "error": redact(err_text),
+                            "stop_batch": True,
+                        }
+                        filesystem_path(run_dir / name).mkdir(parents=True, exist_ok=True)
+                        save_json(run_dir / name / "run_manifest.json", row)
+                        save_json(run_dir / name / "process.json", {"status": row["status"], "has_answer": False})
+                    _upsert_case(report, row)
+                    consecutive_worker_crashes = consecutive_worker_crashes + 1 if row.get("worker_crashed") else 0
+                    if consecutive_worker_crashes >= 3:
+                        row["stop_batch"] = True
+                        row["error"] = (row.get("error", "") + "；连续三个案例发生子进程异常终止，停止派发")
+                    fs_error = row.get("filesystem_error")
+                    consecutive_filesystem_errors = (consecutive_filesystem_errors + 1 if fs_error and fs_error == previous_filesystem_error else int(bool(fs_error)))
+                    previous_filesystem_error = fs_error
+                    if consecutive_filesystem_errors >= 2:
+                        row["stop_batch"] = True
+                        row["error"] = (row.get("error", "") + "；连续两个案例发生同类文件系统错误，停止派发")
+                    stop = stop or row.get("stop_batch", False)
+                    answer = "已生成正式答案" if row["has_answer"] else "未生成正式答案"
+                    why = row.get("completion_reason") or row.get("error", "")
+                    progress.show(
+                        "batch_case_end",
+                        case_handle=handle,
+                        status=row["status"],
+                        elapsed_seconds=row.get("run_elapsed_seconds"),
+                        detail=f"{answer}；{why}",
+                    )
+                    save_json(run_dir / "summary.json", report)
+                if finished:
+                    progress.bar(sum(row.get("status") != "running" for row in report["cases"]), len(jobs), report["not_started"])
+                progress.heartbeat()
+        finally:
+            for job in list(jobs):
+                job.close(terminate=True)
+            jobs.clear()
     return stop
 
 
@@ -254,6 +419,10 @@ def validate_config(config):
         raise ValueError("上下文传输优化开关须为布尔值")
     if type(config.http_max_concurrent_requests) is not int or not 1 <= config.http_max_concurrent_requests <= 64:
         raise ValueError("HTTP 请求槽上限须为 1 至 64 的整数；请依据实际接口额度配置")
+    for field_name in ("seed_max_model_calls", "l1_unreviewed_soft_model_calls", "l1_chain_soft_model_calls"):
+        value = getattr(config, field_name, None)
+        if value is not None and (type(value) is not int or value < 1):
+            raise ValueError(f"{field_name} 必须为正整数或 None")
 
 
 def run_batch(config: Settings = CONFIG, *, dataset_root=DATASET, results_root=RESULTS):
@@ -372,64 +541,112 @@ def _run_existing_cases(config, dataset_root, run_dir, selected, report, progres
 
     jobs, next_index, stop = {}, 0, False
     consecutive_filesystem_errors, previous_filesystem_error = 0, None
+    consecutive_worker_crashes = 0
     ctx = multiprocessing.get_context("spawn")
-    with (ctx.Manager() as manager,
-          ProcessPoolExecutor(max_workers=config.case_workers, max_tasks_per_child=1, mp_context=ctx) as pool):
+    with ctx.Manager() as manager:
         channel = manager.Queue()
-        while jobs or (next_index < len(selected) and not stop):
-            dispatched = False
-            while not stop and next_index < len(selected) and len(jobs) < config.case_workers:
-                name, handle = selected[next_index]
-                # 先持久化意图：归档后若父进程退出，下次仍会识别为未完成。
-                running = {"case": name, "case_handle": handle, "status": "running",
-                           "has_answer": False, "session_id": session_id}
-                with case_lock(run_dir, handle):
-                    _upsert_case(report, running)
+        try:
+            while jobs or (next_index < len(selected) and not stop):
+                dispatched = False
+                while not stop and next_index < len(selected) and len(jobs) < config.case_workers:
+                    name, handle = selected[next_index]
+                    # 先持久化意图：归档后若父进程退出，下次仍会识别为未完成。
+                    running = {"case": name, "case_handle": handle, "status": "running",
+                               "has_answer": False, "session_id": session_id}
+                    with case_lock(run_dir, handle):
+                        _upsert_case(report, running)
+                        _update_summary_counts(report, report["_planned_names"])
+                        save_json(run_dir / "summary.json", {k: v for k, v in report.items() if k != "_planned_names"})
+                        archive_case(run_dir, name, session_id)
+                        job = _submit_isolated_case(
+                            ctx, dataset_root / "cases" / name, run_dir / name, config, handle, channel, session_id
+                        )
+                    jobs[job] = (name, handle)
+                    next_index += 1
+                    progress.show("batch_case_start", case_handle=handle, detail=name)
+                    dispatched = True
+                if dispatched:
+                    progress.bar(sum(row.get("status") != "running" for row in report["cases"]),
+                                 len(jobs), report["not_started"])
+                finished = _wait_jobs(jobs, timeout=0.25)
+                progress.drain(channel)
+                for job in finished:
+                    name, handle = jobs.pop(job)
+                    try:
+                        row = job.result()
+                    except _WorkerProcessCrashed as error:
+                        row = {"case": name, "case_handle": handle, "status": "technical_failure",
+                               "has_answer": False, "session_id": session_id,
+                               "error": redact(f"WorkerProcessCrashed: {error}"),
+                               "worker_crashed": True, "stop_batch": False}
+                        filesystem_path(run_dir / name).mkdir(parents=True, exist_ok=True)
+                        save_json(run_dir / name / "run_manifest.json", row)
+                        save_json(run_dir / name / "process.json", {"status": row["status"], "has_answer": False})
+                    except Exception as error:
+                        err_text = str(error) if isinstance(error, _WorkerRemoteError) else f"{type(error).__name__}: {error}"
+                        row = {"case": name, "case_handle": handle, "status": "technical_failure",
+                               "has_answer": False, "session_id": session_id,
+                               "error": redact(err_text), "stop_batch": True}
+                        filesystem_path(run_dir / name).mkdir(parents=True, exist_ok=True)
+                        save_json(run_dir / name / "run_manifest.json", row)
+                        save_json(run_dir / name / "process.json", {"status": row["status"], "has_answer": False})
+                    consecutive_worker_crashes = consecutive_worker_crashes + 1 if row.get("worker_crashed") else 0
+                    if consecutive_worker_crashes >= 3:
+                        row["stop_batch"] = True
+                        row["error"] = row.get("error", "") + "；连续三个案例发生子进程异常终止，停止派发"
+                    fs_error = row.get("filesystem_error")
+                    consecutive_filesystem_errors = (consecutive_filesystem_errors + 1
+                        if fs_error and fs_error == previous_filesystem_error else int(bool(fs_error)))
+                    previous_filesystem_error = fs_error
+                    if consecutive_filesystem_errors >= 2:
+                        row["stop_batch"] = True
+                        row["error"] = row.get("error", "") + "；连续两个案例发生同类文件系统错误，停止派发"
+                    stop = stop or row.get("stop_batch", False)
+                    _upsert_case(report, row)
+                    _account_attempt(report, row)
                     _update_summary_counts(report, report["_planned_names"])
                     save_json(run_dir / "summary.json", {k: v for k, v in report.items() if k != "_planned_names"})
-                    archive_case(run_dir, name, session_id)
-                    future = pool.submit(run_one, dataset_root / "cases" / name, run_dir / name,
-                                         config, handle, channel, session_id)
-                jobs[future] = (name, handle)
-                next_index += 1
-                progress.show("batch_case_start", case_handle=handle, detail=name)
-                dispatched = True
-            if dispatched:
-                progress.bar(sum(row.get("status") != "running" for row in report["cases"]),
-                             len(jobs), report["not_started"])
-            finished = wait(jobs, timeout=0.25, return_when=FIRST_COMPLETED).done
-            progress.drain(channel)
-            for future in finished:
-                name, handle = jobs.pop(future)
-                try:
-                    row = future.result()
-                except Exception as error:
-                    row = {"case": name, "case_handle": handle, "status": "technical_failure",
-                           "has_answer": False, "session_id": session_id,
-                           "error": redact(f"{type(error).__name__}: {error}"), "stop_batch": True}
-                    filesystem_path(run_dir / name).mkdir(parents=True, exist_ok=True)
-                    save_json(run_dir / name / "run_manifest.json", row)
-                    save_json(run_dir / name / "process.json", {"status": row["status"], "has_answer": False})
-                fs_error = row.get("filesystem_error")
-                consecutive_filesystem_errors = (consecutive_filesystem_errors + 1
-                    if fs_error and fs_error == previous_filesystem_error else int(bool(fs_error)))
-                previous_filesystem_error = fs_error
-                if consecutive_filesystem_errors >= 2:
-                    row["stop_batch"] = True
-                    row["error"] = row.get("error", "") + "；连续两个案例发生同类文件系统错误，停止派发"
-                stop = stop or row.get("stop_batch", False)
-                _upsert_case(report, row)
-                _account_attempt(report, row)
-                _update_summary_counts(report, report["_planned_names"])
-                save_json(run_dir / "summary.json", {k: v for k, v in report.items() if k != "_planned_names"})
-                answer = "已生成正式答案" if row["has_answer"] else "未生成正式答案"
-                progress.show("batch_case_end", case_handle=handle, status=row["status"],
-                              elapsed_seconds=row.get("run_elapsed_seconds"),
-                              detail=f"{answer}；{row.get('completion_reason') or row.get('error', '')}")
-            if finished:
-                progress.bar(sum(row.get("status") != "running" for row in report["cases"]),
-                             len(jobs), report["not_started"])
-            progress.heartbeat()
+                    answer = "已生成正式答案" if row["has_answer"] else "未生成正式答案"
+                    progress.show("batch_case_end", case_handle=handle, status=row["status"],
+                                  elapsed_seconds=row.get("run_elapsed_seconds"),
+                                  detail=f"{answer}；{row.get('completion_reason') or row.get('error', '')}")
+                if finished:
+                    progress.bar(sum(row.get("status") != "running" for row in report["cases"]),
+                                 len(jobs), report["not_started"])
+                progress.heartbeat()
+        except Exception:
+            # Dispatch or result persistence failed. Keep consuming progress while
+            # already-submitted workers finish; each writes its own manifest.
+            # Do not write summary.json again here: it may still be locked.
+            try:
+                while jobs:
+                    finished = _wait_jobs(jobs, timeout=0.25)
+                    progress.drain(channel)
+                    for job in finished:
+                        name, handle = jobs.pop(job)
+                        try:
+                            row = job.result()
+                        except Exception as worker_error:
+                            progress.show("batch_case_end", case_handle=handle,
+                                          status="technical_failure",
+                                          detail=redact(f"子进程结束失败：{type(worker_error).__name__}: {worker_error}"))
+                        else:
+                            answer = "已生成正式答案" if row.get("has_answer") else "未生成正式答案"
+                            why = row.get("completion_reason") or row.get("error", "")
+                            progress.show("batch_case_end", case_handle=handle,
+                                          status=row.get("status", "technical_failure"),
+                                          elapsed_seconds=row.get("run_elapsed_seconds"),
+                                          detail=f"{answer}；{why}；批次汇总待恢复")
+                    progress.heartbeat()
+                progress.drain(channel)
+            except Exception:
+                # Never mask the original failure with a progress/display error.
+                pass
+            raise
+        finally:
+            for job in list(jobs):
+                job.close(terminate=True)
+            jobs.clear()
     return stop
 
 

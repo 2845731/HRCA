@@ -213,6 +213,9 @@ class Incident:
         """核定审核次数、目标与真正新增的证据；缺数据与执行失败均原样回传。"""
         cid = c["chain_id"]
         request = l1.prepare_review(self, c, action, agent)
+        # L1 已发起送审，释放本轮预留的 review 槽并清零未送审探索计数（audit/response 仍保留）。
+        self.rt.budget.release(cid, "review")
+        agent.l1_calls_since_review = 0
         self.rt.records.event(agent.id, "review_requested", request)
         number = len(c["reviews"]) + 1
         rid = f"{cid}-R{number:02d}"
@@ -877,6 +880,8 @@ class Incident:
                     reserved = True
             elif self.rt.budget.reserve(cid):
                 self.walkers[cid].seen.update(ticket.get("evidence_refs", []))
+                self.walkers[cid].l1_calls_total = 0
+                self.walkers[cid].l1_calls_since_review = 0
                 c.update(status="exploring", feedback=ticket.copy(), submitted_checkpoint=None)
                 reserved = True
             else:

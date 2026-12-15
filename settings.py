@@ -24,26 +24,40 @@ class Settings:
     case_limit: int | None = None
     incident_description: str = ""  # 用户提供的故障现象；留空表示不额外提供文字描述。
     # 同时运行的案例数；每个案例都有自己独立的调查次数和预算。
-    case_workers: int = 5
+    case_workers: int = 8
 
     # Lite Again 的传输优化可分别关闭，便于保持同模型、同预算进行对照。
     # 只去重同一次请求内完全一致的 JSON 对象；不删证据、不做模型摘要。
     context_exact_dedup: bool = True
     # 稳定内容前置、动态状态后置，帮助服务端自动前缀缓存；不省略字段。
     context_prefix_cache: bool = True
+    # v007 协议规范化、多轮前缀缓存与 I/O 优化开关（均可独立关闭用于消融对照）。
+    native_tool_calls: bool = True
+    parallel_tool_calls: bool = True
+    multi_turn_messages: bool = True
+    multi_turn_compact_chars: int = 240_000
+    audit_compact_writes: bool = True
+    retry_jitter: bool = True
+    free_fault_guide: bool = True
+    tool_preview_rows: int = 20
+    tool_preview_both_rows: int = 10
+    evidence_preview_refs: int = 12
+    evidence_preview_rows: int = 4
+    synthesis_brief_reason_chars: int = 360
     # HTTP 请求槽总上限，与案例内 L1 并发无关。保持原值 4，不自动增加接口压力。
-    http_max_concurrent_requests: int = 12
+    http_max_concurrent_requests: int = 32
 
     # 首次 Seed 调查最多产生多少个候选起点；实际数量可能更少。
     initial_candidates: int = 4
     # 每个案例的候选起点总上限，包含首次 Seed 和后续补种。
     max_candidates: int = 8
     # 单个案例同时运行的 L1 调查任务数；不是整个批次的并发总数。
-    l1_workers: int = 4
+    # 设为 2 可避免多条候选链同时争抢共享预算而在送审前集体耗尽（批次仍由 case_workers 保持并发）。
+    l1_workers: int = 2
     # 每个 L1 调查族的累计链数上限，包含初始链、fork 分支及补查新建的子链。
     chains_per_l1: int = 10
     branch_frontier_enabled: bool = True  # 是否共享同一调查族发现的分支线索。
-    branch_frontier_summary_limit: int = 12  # 每次呈现给 L1 的分支线索摘要条目上限。
+    branch_frontier_summary_limit: int = 24  # 每次呈现给 L1 的分支线索摘要条目上限。
     # 每条调查链最多延伸的边数，即服务之间最多走多少跳；起点本身不算一跳。
     max_hops: int = 8
     # 每条调查链最多交给 L2 审核多少次；包含首次审核及后续重新审核。
@@ -52,11 +66,18 @@ class Settings:
     max_l1_review_retries: int = 5
     # 每个案例首次 Seed 之外，最多补种多少轮；例如 2 表示最多 1 次首次 + 2 轮补种。
     seed_rounds: int = 5
+    # 单轮初次 Seed 调查的模型调用软上限（达到后强制进入 final_action_only 提交 propose_seeds，不阻断补种轮）。
+    # None 表示不限制；补种轮自动取 min(该值, max(12, 该值 // 2))。
+    seed_max_model_calls: int | None = 36
+    # 单条 L1 链在未获得新一轮 L2 审核前的探索模型调用软上限（达到后强制送审/止损，避免无限查工具耗尽预算）。
+    l1_unreviewed_soft_model_calls: int | None = 28
+    # 单条 L1 链累计模型调用软上限（达到后若已审核则强制 submit，未审核则强制 review→submit）。
+    l1_chain_soft_model_calls: int | None = 44
 
     # 每个案例所有阶段共用的工具调用总上限；预留额度也包含在此上限内。
-    max_tool_calls: int = 400
+    max_tool_calls: int = 500
     # 每个案例所有阶段共用的模型调用总上限；预留额度也包含在此上限内。
-    max_model_calls: int = 200
+    max_model_calls: int = 260
     # 从模型总预算中预留给 Meta 和 Synthesis 的额度，包含下方综合预留，不是额外次数。
     meta_reserve: int = 40
     # Meta 的 select 结果首次校验失败后，最多额外纠错多少次；受剩余模型预算限制。
@@ -68,7 +89,7 @@ class Settings:
     # Synthesis 正式答案最多生成多少次，包含首次生成及校验失败后的重试；格式错误也计入。
     synthesis_max_attempts: int = 8
     # 每一轮 Synthesis 回查最多调用模型多少次，所有轮次仍共享案例总预算。
-    synthesis_lookup_max: int = 8
+    synthesis_lookup_max: int = 3
     # 综合缺少根因时，最多额外将具体问题交回 Meta 多少次；每次都包含原始 reason。
     synthesis_max_meta_returns: int = 3
     # 每次综合回流最多派发多少项 Meta 补查；与常规 meta_followups 分开计数。

@@ -1,6 +1,7 @@
 """结果文件的 Windows 长路径访问和同目录原子写入。"""
 import os
 from pathlib import Path
+import time
 import uuid
 
 
@@ -23,7 +24,17 @@ def atomic_write_text(path, text, encoding="utf-8"):
     tmp = path.parent / (".write-" + uuid.uuid4().hex + ".tmp")
     try:
         tmp.write_text(text, encoding=encoding)
-        os.replace(tmp, path)
+        # Windows may temporarily deny an atomic replace while another process
+        # has the destination open without delete sharing. Keep the temporary
+        # file and retry briefly; never fall back to a non-atomic overwrite.
+        for attempt in range(51):
+            try:
+                os.replace(tmp, path)
+                break
+            except OSError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 50:
+                    raise
+                time.sleep(0.1)
     finally:
         try:
             tmp.unlink(missing_ok=True)

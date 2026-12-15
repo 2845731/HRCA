@@ -5,8 +5,11 @@
 *.pem
 
 # ===== 运行结果（体积过大，不入库）=====
-Result/
-results/
+# 目录保留（.gitkeep 占位），内容不上传
+Result/*
+!Result/.gitkeep
+results/*
+!results/.gitkeep
 .runtime/
 
 # ===== Python 缓存与构建产物 =====

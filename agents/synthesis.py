@@ -117,19 +117,20 @@ def _problem(path, message):
     return {"path": path, "message": str(message)}
 
 
-def _brief_reason(text):
-    """理由摘录最多 160 字符，完整原文由所在条目的对象编号提供。"""
+def _brief_reason(text, max_chars=160):
+    """理由摘录默认 160 字符（生产 synthesize 默认 360），完整原文由所在条目的对象编号提供。"""
+    limit = max(32, int(max_chars))
     text = str(text or "").strip()
-    if len(text) <= 160:
+    if len(text) <= limit:
         return {"summary": text, "summary_truncated": False}
-    prefix = text[:159]
+    prefix = text[:limit - 1]
     sentence_end = max(prefix.rfind(mark) for mark in ("。", "！", "？", "\n")) + 1
-    if sentence_end >= 80:
+    if sentence_end >= limit // 2:
         prefix = prefix[:sentence_end]
     return {"summary": prefix.rstrip() + "…", "summary_truncated": True}
 
 
-def _chain_trajectory(versions, events, index):
+def _chain_trajectory(versions, events, index, *, max_chars=160):
     """每条链汇总一次实际动作和各版审核，回查编号指向已有原文。"""
     latest = max(versions, key=lambda version: version["revision"])
     by_revision = {version["revision"]: version for version in versions}
@@ -162,7 +163,7 @@ def _chain_trajectory(versions, events, index):
         step = {"seq": event["seq"], "agent": "L1", "action": action,
                 "input_revision": data.get("input_revision"),
                 "output_revision": data.get("output_revision"),
-                **_brief_reason(data.get("reason")), "source_object_ids": [event["object_id"]]}
+                **_brief_reason(data.get("reason"), max_chars), "source_object_ids": [event["object_id"]]}
         for key in ("review_received", "child_chain_id", "submitted_revision", "unreviewed_revision"):
             if data.get(key) is not None:
                 step[key] = data[key]
@@ -187,7 +188,7 @@ def _chain_trajectory(versions, events, index):
                       **({"legacy_root_verdict": review["root_verdict"].get("verdict")}
                          if isinstance(review.get("root_verdict"), dict) else {}),
                       "recommendation": review.get("recommendation"),
-                      **_brief_reason(review.get("reason") or review.get("error")),
+                      **_brief_reason(review.get("reason") or review.get("error"), max_chars),
                       "source_object_ids": [object_id]})
     requested = max(len(review_requests), len(reviews), counts["review"] or 0)
     completed = sum(review.get("status") == "reviewed" for review, _, _ in reviews.values())
@@ -202,7 +203,7 @@ def _chain_trajectory(versions, events, index):
             "key_steps": steps}
 
 
-def _trajectory_summary(working_set, index):
+def _trajectory_summary(working_set, index, *, max_chars=160):
     """沿显式链号、审核号和补查请求关联过程，Meta 全局操作只记录一次。"""
     versions_by_chain, events_by_chain = {}, {}
     for version in working_set["真实链版本和审核"]:
@@ -226,13 +227,13 @@ def _trajectory_summary(working_set, index):
     for entry in working_set["META结案"]["branch_assessments"]:
         assessment = index[entry["object_id"]]["object"]
         assessments.setdefault(assessment.get("chain_id"), []).append({
-            "revision": assessment.get("revision"), **_brief_reason(assessment.get("assessment")),
+            "revision": assessment.get("revision"), **_brief_reason(assessment.get("assessment"), max_chars),
             "source_object_ids": [entry["object_id"]],
         })
 
     chains = []
     for chain_id, versions in versions_by_chain.items():
-        summary = _chain_trajectory(versions, events_by_chain.get(chain_id, []), index)
+        summary = _chain_trajectory(versions, events_by_chain.get(chain_id, []), index, max_chars=max_chars)
         latest = max(versions, key=lambda version: version["revision"])
         chain = index[latest["object_id"]]["object"]
         seed_id = (chain.get("seed") or {}).get("seed_id")
@@ -248,7 +249,7 @@ def _trajectory_summary(working_set, index):
                     origin["type"] = "meta_followup"
                 origin["requests"].append({
                     "source_chain_id": request.get("chain_id"), "request_id": request.get("request_id"),
-                    **_brief_reason((request.get("response") or {}).get("reason")),
+                    **_brief_reason((request.get("response") or {}).get("reason"), max_chars),
                     "source_object_ids": [object_id],
                 })
         elif seed_id in initial_seed_ids:
@@ -261,7 +262,7 @@ def _trajectory_summary(working_set, index):
             summary["key_steps"].append({
                 "seq": event.get("seq"), "agent": "Seed", "action": "reseed_response",
                 "request_id": request.get("request_id"), "status": response.get("status", "unknown"),
-                "new_seed_ids": response.get("new_seed_ids", []), **_brief_reason(response.get("reason")),
+                "new_seed_ids": response.get("new_seed_ids", []), **_brief_reason(response.get("reason"), max_chars),
                 "source_object_ids": [object_id] + ([event["object_id"]] if event else []),
             })
         summary["key_steps"].sort(key=lambda step: (step["seq"] is None, step["seq"]))
@@ -291,13 +292,13 @@ def _trajectory_summary(working_set, index):
         step = {"seq": dispatched.get("seq"), "returned_seq": returned.get("seq"),
                 "agent": "Meta", "action": "followup", "target_type": target,
                 "chain_id": ticket.get("chain_id"),
-                **_brief_reason(ticket.get("question") or ticket.get("reason")),
+                **_brief_reason(ticket.get("question") or ticket.get("reason"), max_chars),
                 "returned_status": ticket.get("returned_status") or response.get("status", "unfinished"),
                 "returned_revision": ticket.get("returned_revision"),
                 "new_seed_ids": ticket.get("new_seeds", response.get("new_seed_ids", [])),
                 "source_object_ids": [entry["object_id"]] + [event["object_id"] for event in related.values()]}
         if response.get("reason"):
-            step["response"] = _brief_reason(response["reason"])
+            step["response"] = _brief_reason(response["reason"], max_chars)
         meta_steps.append(step)
     for event in conclusion_events:
         data = index[event["object_id"]]["object"]["data"]
@@ -305,7 +306,7 @@ def _trajectory_summary(working_set, index):
             meta_counts["conclude"] += 1
         meta_steps.append({"seq": event["seq"], "agent": "Meta",
                            "action": "conclude" if event["event"] == "concluded" else "arbitration_failed",
-                           **_brief_reason(data.get("termination_reason")),
+                           **_brief_reason(data.get("termination_reason"), max_chars),
                            "source_object_ids": [event["object_id"]]})
     if not conclusion_events:
         conclusion_id = working_set["META结案"]["object_id"]
@@ -318,13 +319,13 @@ def _trajectory_summary(working_set, index):
         if conclusion.get("termination_reason"):
             meta_steps.append({"seq": None, "agent": "Meta",
                                "action": "conclude" if concluded else "unfinished",
-                               **_brief_reason(conclusion["termination_reason"]),
+                               **_brief_reason(conclusion["termination_reason"], max_chars),
                                "source_object_ids": [conclusion_id]})
     meta_steps.sort(key=lambda step: (step["seq"] is None, step["seq"]))
     return {"chains": chains, "meta": {"action_counts": meta_counts, "key_steps": meta_steps}}
 
 
-def _working_set(trajectory):
+def _working_set(trajectory, *, brief_reason_chars=160):
     """只按记录中显式存在的关系编目；所有原始对象均可按编号回查。"""
     index = {}
 
@@ -511,7 +512,7 @@ def _working_set(trajectory):
     for i, item in enumerate(trajectory.get("综合回流历史", [])):
         oid = add(f"RECOVERY-{i + 1:06d}", f"/综合回流历史/{i}", item)
         working_set["综合回流历史"].append({"object_id": oid, **item})
-    working_set["trajectory_summary"] = _trajectory_summary(working_set, index)
+    working_set["trajectory_summary"] = _trajectory_summary(working_set, index, max_chars=brief_reason_chars)
     working_set["整案症状"] = trajectory.get("整案症状", [])
     working_set["edge_conflicts"] = _edge_conflicts(trajectory["真实链版本和审核"])
     return working_set, index
@@ -526,7 +527,9 @@ def _edge_conflicts(snapshots):
             if review.get("status") != "reviewed":
                 continue
             for i, edge in enumerate(review.get("edge_verdicts", [])):
-                mismatch = edge.get("direction_mismatch") and edge.get("assessed_verdict") == "support"
+                # B1: Any direction_mismatch is an explicit conflict regardless of assessed_verdict
+                # (previously assessed_verdict=="unknown" bypassed conflict tracking).
+                mismatch = bool(edge.get("direction_mismatch"))
                 if edge.get("verdict") != "contradict" and not mismatch:
                     continue
                 conflicts.append({"conflict_id": f"{review['review_id']}:E{i + 1:02d}",
@@ -535,6 +538,7 @@ def _edge_conflicts(snapshots):
                     "review_object_id": f"V-{chain['chain_id']}-{chain['revision']}-R{review_no:03d}",
                     "kind": "direction_mismatch" if mismatch else "contradict",
                     "assessed_direction": edge.get("assessed_direction"),
+                    "assessed_verdict": edge.get("assessed_verdict"),
                     "scope": edge.get("scope", "scope_unknown"),
                     "scope_status": "requires_evidence_comparison",
                     "evidence_scopes": [scope for candidate in chain.get("edges", [])
@@ -612,6 +616,14 @@ def check_draft(case, draft, snapshots, *, case_evidence_refs):
     conflicts_by_edge = {}
     for conflict in _edge_conflicts(snapshots):
         conflicts_by_edge.setdefault((conflict["from"], conflict["to"]), []).append(conflict)
+    supported_forward_edges = {
+        (ev["from"], ev["to"])
+        for snapshot in snapshots
+        for review in snapshot.get("reviews", [])
+        if review.get("status") == "reviewed"
+        for ev in review.get("edge_verdicts", [])
+        if ev.get("verdict") == "support" and not ev.get("direction_mismatch")
+    }
     if not isinstance(draft, dict):
         return None, [_problem("$", "必须是单个对象")], []
     if not isinstance(draft.get("reason"), str) or not draft["reason"].strip():
@@ -675,6 +687,12 @@ def check_draft(case, draft, snapshots, *, case_evidence_refs):
                             "传播边至少需要指标或调用证据")
                     conflicts = conflicts_by_edge.get(key, [])
                     if conflicts:
+                        if any(c.get("kind") == "direction_mismatch" for c in conflicts):
+                            require(
+                                key in supported_forward_edges,
+                                f"{key[0]} → {key[1]} 存在未解决的方向不一致（direction_mismatch），"
+                                "且没有任何已审核版本正向支持该方向；请暂不选入该边或请求补查正向核实",
+                            )
                         resolution = item.get("conflict_resolution")
                         require(isinstance(resolution, dict), "该边存在历史反证/方向冲突，须给 conflict_resolution 或暂不选入")
                         ids = resolution.get("conflict_ids")
@@ -726,7 +744,8 @@ def synthesize(case, conclusion, *, round_no=1, final_mode=False, meta_returns_l
     if recovery_history is not None:
         trajectory["综合回流历史"] = copy.deepcopy(recovery_history)
     snapshots = trajectory["真实链版本和审核"]
-    working_set, index = _working_set(trajectory)
+    brief_chars = getattr(case.cfg, "synthesis_brief_reason_chars", 360)
+    working_set, index = _working_set(trajectory, brief_reason_chars=brief_chars)
     model_working_set = _compact_working_set(working_set, index)
     prefix = f"synthesis/round_{round_no:02d}"
     case.rt.records.save(f"{prefix}/trajectory.json", trajectory)

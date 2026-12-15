@@ -126,9 +126,12 @@ class Budget:
 
     def reserve(self, chain, *, before_walk=True):
         with self.lock:
-            need = {"audit", "response"} - self.holds.get(chain, set())
+            # before_walk=True 时一并预留 review + audit + response 三轮，确保即便共享额度归零，
+            # 未曾送审的 L1 链也能平稳进入送审 → L2 审核 → 提交闭环，而非直接触发 budget_exhausted。
+            slots = {"review", "audit", "response"} if before_walk else {"audit", "response"}
+            need = slots - self.holds.get(chain, set())
             supplement = self._supplement(chain)
-            if need and self._free(supplement) < len(need) + int(before_walk):
+            if need and self._free(supplement) < len(need):
                 return False
             if supplement and need:
                 self.reseed_models_left -= min(

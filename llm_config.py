@@ -10,15 +10,15 @@ from settings import PROJECT
 # max_retries 是首次失败后额外重试的次数，不包含首次请求。
 PROVIDERS = (
     {
-        "provider": "minimax_ye",
-        "model": "MiniMax-M3.1-Flash",
+        "provider": "minimax",
+        "model": "MiniMax-M3",
         "base_url": "https://api.minimaxi.com/v1",
-        "api_key_env": "RCA_MINIMAX_API_KEY_ye",
+        "api_key_env": "RCA_MINIMAX_API_KEY",
         "timeout_seconds": 600,
         "max_retries": 3,
         "retry_initial_seconds": 2,
         "retry_max_seconds": 32,
-        "temperature": None,
+        "temperature": 0.7,
         "investigation_max_tokens": 131072,  # Seed、L1、L2 单次输出上限。
         "synthesis_max_tokens": 131072,  # Meta 仲裁单次输出上限，字段名沿用现有客户端。
         "extra_body": {
@@ -27,34 +27,19 @@ PROVIDERS = (
         },
     },
     {
-        "provider": "minimax",
-        "model": "MiniMax-M3.1-Flash",
-        "base_url": "https://api.minimaxi.com/v1",
-        "api_key_env": "RCA_MINIMAX_API_KEY",
+        "provider": "minimax_alpha",
+        "model": "MiniMax-M3",
+        "base_url": "https://pool1.alphaai.cyou/v1",
+        "api_key_env": "RCA_MINIMAX_API_KEY_alpha",
         "timeout_seconds": 600,
         "max_retries": 3,
         "retry_initial_seconds": 2,
         "retry_max_seconds": 32,
-        "temperature": None,
-        "investigation_max_tokens": 131072,  # Seed、L1、L2 单次输出上限。
-        "synthesis_max_tokens": 131072,  # Meta 仲裁单次输出上限，字段名沿用现有客户端。
-        "extra_body": {
-            "reasoning_split": True,
-            "reasoning_effort": "low",
-        },
-    },
-        {
-        "provider": "minimax",
-        "model": "MiniMax-M3.1-Flash",
-        "base_url": "https://api.minimaxi.com/v1",
-        "api_key_env": "RCA_MINIMAX_API_KEY",
-        "timeout_seconds": 600,
-        "max_retries": 3,
-        "retry_initial_seconds": 2,
-        "retry_max_seconds": 32,
-        "temperature": None,
-        "investigation_max_tokens": 131072,  # Seed、L1、L2 单次输出上限。
-        "synthesis_max_tokens": 131072,  # Meta 仲裁单次输出上限，字段名沿用现有客户端。
+        "temperature": 0.7,
+        # 与 test_remote_vllm.py 一致，不在请求中指定 max_tokens。
+        "investigation_max_tokens": None,
+        "synthesis_max_tokens": None,
+        # 开启低档思考模式（实测 pool1.alphaai.cyou 直接兼容官方参数，且保持 reasoning_content 拆分与前缀缓存命中）。
         "extra_body": {
             "reasoning_split": True,
             "reasoning_effort": "low",
@@ -62,14 +47,14 @@ PROVIDERS = (
     },
     {
         "provider": "minimax_ye",
-        "model": "MiniMax-M3.1-Flash",
+        "model": "MiniMax-M3",
         "base_url": "https://api.minimaxi.com/v1",
         "api_key_env": "RCA_MINIMAX_API_KEY_ye",
         "timeout_seconds": 600,
-        "max_retries": 3,
+        "max_retries": 1,
         "retry_initial_seconds": 2,
         "retry_max_seconds": 32,
-        "temperature": None,
+        "temperature": 0.7,
         "investigation_max_tokens": 131072,  # Seed、L1、L2 单次输出上限。
         "synthesis_max_tokens": 131072,  # Meta 仲裁单次输出上限，字段名沿用现有客户端。
         "extra_body": {
@@ -77,23 +62,76 @@ PROVIDERS = (
             "reasoning_effort": "low",
         },
     },
-    {
-        "provider": "minimax",
-        "model": "MiniMax-M3.1-Flash",
-        "base_url": "https://api.minimaxi.com/v1",
-        "api_key_env": "RCA_MINIMAX_API_KEY",
-        "timeout_seconds": 600,
-        "max_retries": 3,
-        "retry_initial_seconds": 2,
-        "retry_max_seconds": 32,
-        "temperature": None,
-        "investigation_max_tokens": 131072,  # Seed、L1、L2 单次输出上限。
-        "synthesis_max_tokens": 131072,  # Meta 仲裁单次输出上限，字段名沿用现有客户端。
-        "extra_body": {
-            "reasoning_split": True,
-            "reasoning_effort": "low",
-        },
-    },
+
+
+    # {
+    #     "provider": "minimax_ye",
+    #     "model": "MiniMax-M3.1-Flash",
+    #     "base_url": "https://api.minimaxi.com/v1",
+    #     "api_key_env": "RCA_MINIMAX_API_KEY_ye",
+    #     "timeout_seconds": 600,
+    #     "max_retries": 3,
+    #     "retry_initial_seconds": 2,
+    #     "retry_max_seconds": 32,
+    #     "temperature": None,
+    #     "investigation_max_tokens": 131072,  # Seed、L1、L2 单次输出上限。
+    #     "synthesis_max_tokens": 131072,  # Meta 仲裁单次输出上限，字段名沿用现有客户端。
+    #     "extra_body": {
+    #         "reasoning_split": True,
+    #         "reasoning_effort": "low",
+    #     },
+    # },
+    # {
+    #     "provider": "minimax",
+    #     "model": "MiniMax-M3.1-Flash",
+    #     "base_url": "https://api.minimaxi.com/v1",
+    #     "api_key_env": "RCA_MINIMAX_API_KEY",
+    #     "timeout_seconds": 600,
+    #     "max_retries": 3,
+    #     "retry_initial_seconds": 2,
+    #     "retry_max_seconds": 32,
+    #     "temperature": None,
+    #     "investigation_max_tokens": 131072,  # Seed、L1、L2 单次输出上限。
+    #     "synthesis_max_tokens": 131072,  # Meta 仲裁单次输出上限，字段名沿用现有客户端。
+    #     "extra_body": {
+    #         "reasoning_split": True,
+    #         "reasoning_effort": "low",
+    #     },
+    # },
+    #     {
+    #     "provider": "minimax",
+    #     "model": "MiniMax-M3.1-Flash",
+    #     "base_url": "https://api.minimaxi.com/v1",
+    #     "api_key_env": "RCA_MINIMAX_API_KEY",
+    #     "timeout_seconds": 600,
+    #     "max_retries": 3,
+    #     "retry_initial_seconds": 2,
+    #     "retry_max_seconds": 32,
+    #     "temperature": None,
+    #     "investigation_max_tokens": 131072,  # Seed、L1、L2 单次输出上限。
+    #     "synthesis_max_tokens": 131072,  # Meta 仲裁单次输出上限，字段名沿用现有客户端。
+    #     "extra_body": {
+    #         "reasoning_split": True,
+    #         "reasoning_effort": "low",
+    #     },
+    # },
+    # {
+    #     "provider": "minimax_ye",
+    #     "model": "MiniMax-M3.1-Flash",
+    #     "base_url": "https://api.minimaxi.com/v1",
+    #     "api_key_env": "RCA_MINIMAX_API_KEY_ye",
+    #     "timeout_seconds": 600,
+    #     "max_retries": 3,
+    #     "retry_initial_seconds": 2,
+    #     "retry_max_seconds": 32,
+    #     "temperature": None,
+    #     "investigation_max_tokens": 131072,  # Seed、L1、L2 单次输出上限。
+    #     "synthesis_max_tokens": 131072,  # Meta 仲裁单次输出上限，字段名沿用现有客户端。
+    #     "extra_body": {
+    #         "reasoning_split": True,
+    #         "reasoning_effort": "low",
+    #     },
+    # },
 )
 
 
@@ -110,6 +148,15 @@ def load_credentials():
     except OSError:
         raise LLMConfigurationError("无法读取本项目 .env；请检查文件权限，尚未调用接口。") from None
     # 本版本 .env 优先；仅在本地未配置时回退到专用环境变量。
+    seen_env = {}
+    for row in PROVIDERS:
+        prov, env_name = row["provider"], row["api_key_env"]
+        if prov in seen_env and seen_env[prov] != env_name:
+            raise LLMConfigurationError(
+                f"模型配置中 provider 名称冲突：{prov} 同时绑定了 {seen_env[prov]} 与 {env_name}；"
+                "请为不同中转站/账号配置不同的 provider 名称，尚未调用接口。"
+            )
+        seen_env[prov] = env_name
     secrets = {
         row["provider"]: (local.get(row["api_key_env"]) or os.environ.get(row["api_key_env"]) or "").strip()
         for row in PROVIDERS
@@ -158,5 +205,10 @@ def public_config_summary(config=None):
         "maximum_concurrent_http_requests": config.http_max_concurrent_requests,
         "context_exact_dedup": config.context_exact_dedup,
         "context_prefix_cache": config.context_prefix_cache,
+        "native_tool_calls": getattr(config, "native_tool_calls", False),
+        "parallel_tool_calls": getattr(config, "parallel_tool_calls", False),
+        "multi_turn_messages": getattr(config, "multi_turn_messages", False),
+        "audit_compact_writes": getattr(config, "audit_compact_writes", False),
+        "retry_jitter": getattr(config, "retry_jitter", False),
         "price_note": "仅统计接口返回的用量，不推算费用",
     }

@@ -8,6 +8,12 @@ import sys
 from pathlib import Path
 from settings import BASELINE, PROJECT
 
+_MALFORMED_ERRORS = {
+    "LLM 思考内容未完整结束；不能将其当成最终答案",
+    "LLM 只返回了思考内容，没有最终答案",
+    "LLM 返回了空内容",
+}
+
 
 def prepare_imports():
     """优先用当前环境；本机默认 Anaconda 与参考 .venv 同版本，可复用已装包。"""
@@ -20,7 +26,6 @@ def prepare_imports():
         fields = dict(line.split(" = ", 1) for line in cfg.read_text().splitlines() if " = " in line)
         same_version = fields.get("version", "").split(".")[:2] == list(map(str, sys.version_info[:2]))
         if same_version:
-            # 只追加同一 Python 主次版本的包目录，不修改全局环境，也不自动安装。
             packages = venv / "Lib/site-packages"
             if str(packages) not in sys.path:
                 sys.path.append(str(packages))
@@ -41,15 +46,13 @@ def use_installed_runtime(script):
     raise SystemExit("缺少分析依赖，请使用 README 指定的本机 Python 或安装 requirements.txt。")
 
 
-def load_project_client():
+def load_project_client(runtime_context=None):
     """用本项目参数组装原客户端，不复制重试循环，也不加载旧实验的模型配置。"""
     from openai import OpenAI
     from llm_config import PROVIDERS, load_credentials
     from clients import minimax_client
 
     secrets = load_credentials()
-    # 原客户端的日志和审计共用这个脱敏集合；绕过旧加载器后仍须在此注册密钥。
-    # 这两处内部接口的使用集中在本适配边界，不向 Agent 或其他模块扩散。
     with minimax_client._LOCK:
         minimax_client._SECRETS.update(secrets.values())
     clients = []
@@ -61,14 +64,24 @@ def load_project_client():
             max_retries=0,  # 只使用原客户端的显式重试，避免两层重试叠加。
         )
         clients.append(minimax_client.MiniMaxClient(
-            sdk, row["model"], provider=row["provider"],
-            extra_body=row["extra_body"], settings=row,
+            sdk,
+            row["model"],
+            provider=row["provider"],
+            extra_body=row["extra_body"],
+            settings=row,
+            runtime_context=runtime_context,
         ))
     return minimax_client.FallbackClient(clients, max_rounds=1)
 
 
+def _stage_for(agent_id: str) -> str:
+    return "meta" if agent_id.startswith(("meta", "synthesis")) else "investigation"
+
+
 class Model:
-    """每案例创建独立客户端；请求槽默认仍跨实验共享，避免同账号并发叠加。"""
+    """每案例创建独立客户端；通过 per-instance runtime_context 避免并发修改 os.environ。"""
+
+    supports_call_turn = True
 
     def __init__(self, output_dir, case_name, attempt_id, cfg=None):
         if cfg is None:
@@ -78,38 +91,61 @@ class Model:
         if type(limit) is not int or not 1 <= limit <= 64:
             raise ValueError("http_max_concurrent_requests 必须是 1 至 64 的整数")
         self.context_prefix_cache = getattr(cfg, "context_prefix_cache", False)
-        os.environ.update(
-            PEARLRCA_CASE_NAME=case_name,
-            PEARLRCA_RUN_ATTEMPT_ID=attempt_id,
-            PEARLRCA_LLM_AUDIT_DIR=str(output_dir / "llm_calls"),
-            PEARLRCA_LLM_CACHE_DIR=str(output_dir / "llm_cache"),
-            PEARLRCA_LLM_SLOT_DIR=str(PROJECT / ".runtime/request_slots"),
-            PEARLRCA_LLM_MAX_CONCURRENT_REQUESTS=str(limit),
-        )
-        self.client = load_project_client()
+        out = Path(output_dir)
+        self.runtime_context = {
+            "case_name": case_name,
+            "attempt_id": attempt_id,
+            "audit_dir": str(out / "llm_calls"),
+            "cache_dir": str(out / "llm_cache"),
+            "slot_dir": str(PROJECT / ".runtime/request_slots"),
+            "max_concurrent_requests": limit,
+            "compact_audit": bool(getattr(cfg, "audit_compact_writes", True)),
+            "retry_jitter": bool(getattr(cfg, "retry_jitter", True)),
+        }
+        # Batch-constant slot limit retained in env for compatibility with legacy callers/tests.
+        os.environ["PEARLRCA_LLM_MAX_CONCURRENT_REQUESTS"] = str(limit)
+        self.client = load_project_client(runtime_context=self.runtime_context)
 
     def call(self, system: str, user: str, *, agent_id: str) -> dict:
         from clients.json_output import parse_model_json
 
-        # 仲裁只在各调查线程返回后执行；原客户端据阶段选用输出长度。
-        os.environ["PEARLRCA_RUN_STAGE"] = "meta" if agent_id.startswith(("meta", "synthesis")) else "investigation"
+        stage = _stage_for(agent_id)
         try:
             role = f"当前角色编号：{agent_id}"
             request_user = f"{user}\n{role}" if self.context_prefix_cache else f"{role}\n{user}"
-            text = self.client.chat(system, request_user)
+            text = self.client.chat(system, request_user, stage=stage)
         except RuntimeError as exc:
-            # 原客户端会拒绝残缺的 <think> 标签。缺失最终答案属于本轮输出格式错误：
-            # 让该角色在自己的调用预算内纠正，不读思考正文，也不把它升级成通道故障。
-            malformed = {
-                "LLM 思考内容未完整结束；不能将其当成最终答案",
-                "LLM 只返回了思考内容，没有最终答案",
-                "LLM 返回了空内容",
-            }
-            if str(exc) in malformed:
+            if str(exc) in _MALFORMED_ERRORS:
                 raise ValueError("未得到完整最终 JSON，请只返回一个完整对象") from exc
-            raise  # 接口耗尽、拒绝和其他执行故障仍按原客户端政策处理。
+            raise
         result = parse_model_json(text)
         if not isinstance(result, dict):
             raise ValueError("模型必须返回单个 JSON 对象")
-        json.dumps(result, allow_nan=False)  # JSON 不允许 NaN/Infinity；交回角色按格式纠正。
+        json.dumps(result, allow_nan=False)
         return result
+
+    def call_turn(
+        self,
+        messages: list[dict],
+        *,
+        tools: list[dict] | None = None,
+        tool_choice=None,
+        parallel_tool_calls: bool | None = None,
+        response_format=None,
+        agent_id: str,
+    ) -> dict:
+        """Multi-turn request returning ``{content, tool_calls, finish_reason, returned_model, usage}``."""
+        stage = _stage_for(agent_id)
+        try:
+            return self.client.chat_messages(
+                messages,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
+                response_format=response_format,
+                stage=stage,
+            )
+        except RuntimeError as exc:
+            if str(exc) in _MALFORMED_ERRORS:
+                raise ValueError("未得到完整最终回复或工具调用") from exc
+            raise

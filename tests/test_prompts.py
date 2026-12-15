@@ -166,7 +166,8 @@ class PromptTests(unittest.TestCase):
                 self.assertIn("如何区分", result["guide"]["pod_failure"])
                 self.assertEqual(result["evidence_refs"], [])
                 self.assertEqual(session.data_queries, 0)
-                self.assertEqual(runtime.budget.tools, 1)
+                expected_cost = 0 if getattr(CONFIG, "free_fault_guide", False) else 1
+                self.assertEqual(runtime.budget.tools, expected_cost)
                 runtime.tele.call.assert_not_called()
 
     def test_invalid_guide_request_is_a_correctable_action_not_tool_failure(self):

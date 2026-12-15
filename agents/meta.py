@@ -552,6 +552,40 @@ def family_coverage(case, page_offsets=None):
     return result
 
 
+def symptom_reach_summary(case):
+    """C3: Service-agnostic coverage overview across all registered symptoms (zero hardcoded names)."""
+    pending_by_service = {}
+    frontiers = getattr(case, "branch_frontiers", None) or {}
+    families = getattr(case, "families", None) or {}
+    meta_seen = getattr(getattr(case, "meta", None), "seen", set())
+    for seed_id, frontier in frontiers.items():
+        ids = families.get(seed_id, [])
+        family = [case.chains[cid] for cid in ids if cid in case.chains]
+        view = frontier.family_summary(family, case.symptoms, meta_seen, limit=None)
+        for task in view.get("items", []):
+            if task.get("status") in {"pending", "unresolved"}:
+                svc = task.get("neighbor")
+                if svc:
+                    pending_by_service[svc] = pending_by_service.get(svc, 0) + 1
+    rows = []
+    chains = list(case.chains.values())
+    for idx, symptom in enumerate(case.symptoms):
+        svc = symptom.get("service")
+        explainers = [
+            c["chain_id"]
+            for c in chains
+            if _explains_symptom(case, submitted_view(c), symptom) is not None
+        ]
+        rows.append({
+            "symptom_index": idx,
+            "service": svc,
+            "reached_by_supported_chain": bool(explainers),
+            "explained_by_chains": sorted(explainers),
+            "pending_frontier_edges_count": pending_by_service.get(svc, 0),
+        })
+    return rows
+
+
 def priority_propagation_gaps(coverage, limit=3):
     """仅挑选有已登记症状证据的开放邻居，供 Meta 判断处置；线索不是传播结论。"""
     gaps = []
@@ -579,6 +613,7 @@ def arbitrate(case, *, synthesis_feedback=None, recovery_history=None):
     visited_family_pages = set()
     visited_symptom_pages = set()
     displayed_tasks = {}
+    page_notice = ""
     while True:
         if case.finalize_only and not handoff_reported:
             case.handoff_to_meta()
@@ -620,6 +655,18 @@ def arbitrate(case, *, synthesis_feedback=None, recovery_history=None):
                     break
         visited_family_pages.update((family["seed_id"], family["page_offset"]) for family in coverage)
         visited_symptom_pages.add(symptom_offset)
+        for family in coverage:
+            family["unvisited_page_offsets"] = [
+                off for off in range(0, family["open_total"], symptom_limit)
+                if (family["seed_id"], off) not in visited_family_pages
+            ]
+        symptom_unvisited = [
+            off for off in range(0, len(case.symptoms), symptom_limit)
+            if off not in visited_symptom_pages
+        ]
+        symptom_page["unvisited_page_offsets"] = symptom_unvisited
+        has_unvisited_family_pages = any(family["unvisited_page_offsets"] for family in coverage)
+        has_unvisited_symptom_pages = bool(symptom_unvisited)
         recovery_no = synthesis_feedback.get("meta_return_no") if synthesis_feedback else None
         used_recovery = sum(t.get("recovery_no") == recovery_no for t in case.followups) if recovery_no else 0
         normal_used = sum(not t.get("recovery_no") for t in case.followups)
@@ -636,37 +683,76 @@ def arbitrate(case, *, synthesis_feedback=None, recovery_history=None):
             "priority_propagation_gaps": priority_gaps,
             "priority_unexplained_symptoms": priority_symptoms,
             "symptom_coverage": symptom_page,
+            "symptom_reach_summary": symptom_reach_summary(case),
             "page_turns_left": max(0, page_turn_limit - page_turns),
             "finalize_only": case.finalize_only,
             "synthesis_feedback": copy.deepcopy(synthesis_feedback),
             "recovery_history": copy.deepcopy(recovery_history or []),
         }
+        if page_notice:
+            ctx["page_notice"] = page_notice
+            page_notice = ""
         actions = ["conclude"]
         if not case.finalize_only and page_turns < page_turn_limit:
-            actions.extend(["view_family_tasks", "view_symptoms"])
+            if has_unvisited_family_pages:
+                actions.append("view_family_tasks")
+            if has_unvisited_symptom_pages:
+                actions.append("view_symptoms")
         if not case.finalize_only and left:
             actions.append("followup")
         action = case.meta.step(ctx, actions)
         try:
             if action["action"] == "view_symptoms":
+                require(bool(symptom_unvisited), "全部症状页均已展示，无需继续翻页，请直接 conclude 或 followup")
                 offset = action.get("offset")
-                require(type(offset) is int and 0 <= offset < len(case.symptoms)
-                        and offset % symptom_limit == 0 and offset not in visited_symptom_pages,
-                        "offset 必须是尚未展示的有效症状页起点")
-                symptom_offset = offset
+                if type(offset) is int and offset in symptom_unvisited:
+                    chosen = offset
+                else:
+                    if type(offset) is int:
+                        aligned = (max(0, offset) // symptom_limit) * symptom_limit
+                        chosen = aligned if aligned in symptom_unvisited else min(
+                            symptom_unvisited, key=lambda x: (abs(x - offset), x)
+                        )
+                    else:
+                        chosen = symptom_unvisited[0]
+                    page_notice = (
+                        f"请求的症状页 offset={offset!r} 无效或已展示，已自动跳转到尚未展示的有效页 offset={chosen}。"
+                    )
+                symptom_offset = chosen
                 page_turns += 1
                 case.meta.accepted()
                 continue
             if action["action"] == "view_family_tasks":
                 seed_id = action.get("seed_id")
                 family = next((item for item in coverage if item["seed_id"] == seed_id), None)
-                require(family is not None, "请选择 family_coverage 中的真实 seed_id")
+                available_map = {
+                    item["seed_id"]: item["unvisited_page_offsets"]
+                    for item in coverage if item["unvisited_page_offsets"]
+                }
+                require(
+                    family is not None,
+                    f"请选择 family_coverage 中的真实 seed_id；当前有未展示页的家族与合法 offset：{available_map}",
+                )
+                unvisited = family["unvisited_page_offsets"]
+                require(
+                    bool(unvisited),
+                    f"{seed_id} 已无未展示页；当前有未展示页的家族与合法 offset：{available_map}；若无需翻页请直接 conclude 或 followup",
+                )
                 offset = action.get("offset")
-                limit = max(1, getattr(case.cfg, "branch_frontier_summary_limit", 12))
-                require(type(offset) is int and 0 <= offset < family["open_total"]
-                        and offset % limit == 0, "offset 必须是有效页起点")
-                require((seed_id, offset) not in visited_family_pages, "该家族页已经展示，请选择尚未展示的页")
-                page_offsets[seed_id] = offset
+                if type(offset) is int and offset in unvisited:
+                    chosen = offset
+                else:
+                    if type(offset) is int:
+                        aligned = (max(0, offset) // symptom_limit) * symptom_limit
+                        chosen = aligned if aligned in unvisited else min(
+                            unvisited, key=lambda x: (abs(x - offset), x)
+                        )
+                    else:
+                        chosen = unvisited[0]
+                    page_notice = (
+                        f"请求的 {seed_id} offset={offset!r} 无效或已展示，已自动跳转到尚未展示的有效页 offset={chosen}。"
+                    )
+                page_offsets[seed_id] = chosen
                 page_turns += 1
                 case.meta.accepted()
                 continue

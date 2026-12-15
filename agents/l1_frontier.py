@@ -42,6 +42,30 @@ class BranchFrontier:
         self._ids = {}
         self._tasks = {}
         self._state_signatures = {}
+        # C1: Direction-neutral two-window edge anomaly stats keyed by sorted service pair.
+        self._edge_anomalies = {}
+        # B1: Unverified reverse-direction hints queued from L2 direction_mismatch reviews.
+        self._reverse_hints = {}
+
+    def suggest_reverse(self, from_svc, to_svc, review_id, reason="", *,
+                        source_chain=None, source_revision=None, evidence_refs=()):
+        """Record an unverified reverse-edge candidate note from L2 direction_mismatch."""
+        if not from_svc or not to_svc or from_svc == to_svc:
+            return
+        hint = {
+            "from": from_svc,
+            "to": to_svc,
+            "review_id": review_id,
+            "source_chain": source_chain,
+            "source_revision": source_revision,
+            "reason": str(reason or ""),
+            "evidence_refs": list(evidence_refs or ()),
+            "verified": False,
+        }
+        bucket = self._reverse_hints.setdefault((from_svc, to_svc), [])
+        if hint not in bucket:
+            bucket.append(hint)
+            self.frontier_revision += 1
 
     def observe(self, chain, revision, args, result, *, source_agent=None, source_round=None,
                 complete_result=True):
@@ -83,6 +107,31 @@ class BranchFrontier:
                                 complete_result=complete_result)
                 if item not in self.observations:
                     self.observations.append(item)
+                    changed = True
+            # C1: Record direction-neutral two-window edge anomaly metadata when present.
+            comparisons = result.get("edge_comparisons")
+            for cmp_row in comparisons if isinstance(comparisons, list) else []:
+                if not isinstance(cmp_row, dict):
+                    continue
+                caller, callee = cmp_row.get("caller"), cmp_row.get("callee")
+                if not caller or not callee:
+                    continue
+                pair_key = tuple(sorted((caller, callee)))
+                score = float(cmp_row.get("anomaly_score") or 0.0)
+                has_anom = bool(cmp_row.get("has_anomaly"))
+                delta_summary = {
+                    k: cmp_row.get(k)
+                    for k in ("comparison_status", "normal_pairs", "abnormal_pairs",
+                              "p95_ms_ratio", "mean_ms_ratio", "error_rate_delta", "anomaly_score")
+                    if cmp_row.get(k) is not None
+                }
+                prev_meta = self._edge_anomalies.get(pair_key)
+                if prev_meta is None or score > prev_meta.get("anomaly_score", 0.0) or (has_anom and not prev_meta.get("has_anomaly")):
+                    self._edge_anomalies[pair_key] = {
+                        "has_anomaly": has_anom or bool(prev_meta and prev_meta.get("has_anomaly")),
+                        "anomaly_score": max(score, prev_meta.get("anomaly_score", 0.0) if prev_meta else 0.0),
+                        "delta_summary": delta_summary,
+                    }
                     changed = True
         if changed:
             self.frontier_revision += 1
@@ -198,6 +247,18 @@ class BranchFrontier:
             if stored["status"] in {"deferred", "unresolved"} and row["status"] == "pending":
                 row["status"] = stored["status"]
             row["reason"] = stored["reason"]
+            pair_meta = self._edge_anomalies.get(tuple(sorted((row["at"], row["neighbor"]))))
+            rev_hints = []
+            for h in self._reverse_hints.get((row["at"], row["neighbor"]), ()):
+                h_copy = copy.deepcopy(h)
+                h_copy["evidence_refs"] = [r for r in h_copy.get("evidence_refs", []) if r in seen]
+                rev_hints.append(h_copy)
+            if rev_hints:
+                row["reverse_suggestions"] = rev_hints
+            row["has_observed_edge_anomaly"] = bool(pair_meta and pair_meta.get("has_anomaly")) or bool(rev_hints)
+            row["anomaly_score"] = float(pair_meta.get("anomaly_score", 0.0)) if pair_meta else 0.0
+            if pair_meta and pair_meta.get("delta_summary"):
+                row["edge_delta_summary"] = copy.deepcopy(pair_meta["delta_summary"])
             signature = (
                 row["status"], row["review_verdict"],
                 tuple(sorted((str(v.get("review_id")), str(v.get("revision")), str(v.get("verdict")))
@@ -206,7 +267,18 @@ class BranchFrontier:
             if self._state_signatures.get(row["task_id"]) != signature:
                 self._state_signatures[row["task_id"]] = signature
                 self.frontier_revision += 1
-        rows = sorted(candidates.values(), key=lambda x: (x["status"] != "pending", not x["symptom_clues"], x["path"]))
+        # C1: Direction-neutral, name-neutral priority using observed symptom clues & two-window anomaly magnitude.
+        rows = sorted(
+            candidates.values(),
+            key=lambda x: (
+                x["status"] != "pending",
+                not x["symptom_clues"],
+                not x.get("has_observed_edge_anomaly", False),
+                -float(x.get("anomaly_score", 0.0) or 0.0),
+                len(x["path"]),
+                x["path"],
+            ),
+        )
         shown = rows if limit is None else rows[:limit]
         queries = [q for q in self.query_records
                    if q.get("source_chain") == chain["chain_id"] or q.get("source_agent")]
@@ -236,7 +308,17 @@ class BranchFrontier:
                     )
                 if old is None or priority(row) > priority(old):
                     rows[row["task_id"]] = row
-        ordered = sorted(rows.values(), key=lambda x: (x["status"] != "pending", not x["symptom_clues"], x["task_id"]))
+        ordered = sorted(
+            rows.values(),
+            key=lambda x: (
+                x["status"] != "pending",
+                not x["symptom_clues"],
+                not x.get("has_observed_edge_anomaly", False),
+                -float(x.get("anomaly_score", 0.0) or 0.0),
+                len(x["path"]),
+                x["task_id"],
+            ),
+        )
         shown = ordered if limit is None else ordered[:limit]
         return {
             "frontier_revision": self.frontier_revision, "items": shown, "total": len(ordered),

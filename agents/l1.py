@@ -5,7 +5,7 @@ import json
 import state
 from state import Limit, refs_in
 from .loop import Session, Invalid, reason, require, checked_symptom, evidence_scopes
-from .l1_frontier import same_target
+from .l1_frontier import _submitted_view, same_target
 from output_contract import FAULT_KINDS
 
 
@@ -278,13 +278,19 @@ def walk_step(case, c):
         case.rt.records.event(s.id, "unreviewed_change_deferred", entry)
         ctx["review_limit_notice"] = message + " 如要提交当前已审核版本，须核对新证据并在 submit 明确填写 confirm_no_contradiction:true；有反证或关键疑问则停止或补种。"
     actions = ["choose_symptom", "extend", "fork", "backtrack", "review", "submit", "reseed", "stop"]
+    can_submit_now = current_review or checkpoint_ready
+    s.l1_can_submit_now = can_submit_now
+    s.l1_final_allowed_actions = (
+        ["submit", "reseed", "stop"] if can_submit_now else ["review", "reseed", "stop"]
+    )
+    step_slot = "response" if last else "review"
     root_stop_confirmation_used = False
     pending_stop = None
     pending_branch_action = None
     branch_reminder_used = False
     while True:
         try:
-            a = s.step(ctx, actions, slot="response" if last else None)
+            a = s.step(ctx, actions, slot=step_slot)
         except Limit as exc:
             if pending_branch_action is not None and str(exc) == "model_budget_exhausted":
                 a = pending_branch_action
@@ -333,29 +339,56 @@ def walk_step(case, c):
                     require(a.get("at") in nodes, "fork.at 必须是已走过的节点")
                     pos = nodes.index(a["at"])
                     nodes, edges = nodes[: pos + 1], edges[:pos]
-                edge = checked_edge(case, a.get("edge"), nodes, s)
-                # 原样交给 L2 的是 L1 的假设理由，不替换 observed_calls 中的调用事实。
-                edge["hypothesis_reason"] = why
-                new_nodes, new_edges = nodes + [edge["to"]], edges + [edge]
-                if op == "fork":
+                    edge = checked_edge(case, a.get("edge"), nodes, s)
+                    # 原样交给 L2 的是 L1 的假设理由，不替换 observed_calls 中的调用事实。
+                    edge["hypothesis_reason"] = why
+                    new_nodes, new_edges = nodes + [edge["to"]], edges + [edge]
                     target = (checked_symptom(case, a["target_symptom"], s)
                               if a.get("target_symptom") is not None else c["target_symptom"])
                     proposed_refs = refs_in({"edges": new_edges, "target_symptom": target})
                     for other_id in family:
-                        other = case.chains[other_id]
-                        if (other["nodes"][:len(new_nodes)] != new_nodes
-                                or not same_target(other.get("target_symptom"), target)
-                                or other["status"] not in {"exploring", "submitted"}):
+                        other_raw = case.chains[other_id]
+                        other = _submitted_view(other_raw)
+                        if other["nodes"][:len(new_nodes)] != new_nodes:
                             continue
                         existing_refs = refs_in({"edges": other["edges"][:len(new_edges)],
                                                  "target_symptom": other.get("target_symptom")})
-                        require(bool(proposed_refs - existing_refs),
-                                f"{other_id} 已有相同范围、目标和路径，且无新增证据；复用已有链或选择未覆盖分支")
+                        if (other_raw["status"] in {"exploring", "submitted"}
+                                and same_target(other.get("target_symptom"), target)):
+                            require(bool(proposed_refs - existing_refs),
+                                    f"{other_id} 已有相同范围、目标和路径，且无新增证据；复用已有链或选择未覆盖分支")
+                        # C3: Also block re-forking an edge already contradicted by L2 without new evidence.
+                        other_rev = other.get("last_review") or {}
+                        if other_rev.get("status") == "reviewed":
+                            contradicted = any(
+                                (ev.get("from"), ev.get("to")) == (edge["from"], edge["to"])
+                                and ev.get("verdict") == "contradict"
+                                for ev in other_rev.get("edge_verdicts", [])
+                            )
+                            if contradicted and same_target(other.get("target_symptom"), target):
+                                require(bool(proposed_refs - existing_refs),
+                                        f"{other_id} 中 {edge['from']} → {edge['to']} 已被 L2 给出反证且本次无新增证据，请先补充区分证据")
                     new_id = f"{c['seed']['seed_id']}-C{len(family) + 1:02d}"
                     require(case.rt.budget.reserve(new_id), "预算不足以再开分支并审核，继续原分支或结束")
                     new_child = make_chain(case, c["seed"], len(family) + 1, c, new_nodes, new_edges,
                                            target_symptom=target)
                 else:
+                    # C3: Support legacy single edge={...} or batched edges=[e1, ...] (1..3 consecutive hops).
+                    has_single = a.get("edge") is not None
+                    has_batch = a.get("edges") is not None
+                    require(has_single ^ has_batch, "extend 必须提供 edge 或 edges（1~3 条连续边），不能同时为空或同时提供")
+                    if has_batch:
+                        raw_edges = a["edges"]
+                        require(isinstance(raw_edges, list) and 1 <= len(raw_edges) <= 3,
+                                "extend.edges 必须是包含 1 至 3 条连续边的列表")
+                    else:
+                        raw_edges = [a["edge"]]
+                    new_nodes, new_edges = list(nodes), list(edges)
+                    for raw_edge in raw_edges:
+                        checked = checked_edge(case, raw_edge, new_nodes, s)
+                        checked["hypothesis_reason"] = why
+                        new_nodes.append(checked["to"])
+                        new_edges.append(checked)
                     if len(c["reviews"]) >= case.cfg.reviews_per_chain:
                         defer_change(a, "本链审核次数已用完，新增传播边未审核且未加入当前链。")
                         continue

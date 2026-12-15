@@ -29,10 +29,10 @@ from .features import metric_sql, log_sql
 
 TOOL_HELP = {
     "inspect_telemetry": "查看目录：action=inventory（十表行数、覆盖）、columns（另传 table）、components（观测服务名）、rows（table必填；可传fields字段列表、component、start/end、filters={原字段:标量}、limit，返回原行编号和证据）。表名为 normal/abnormal 加 _metrics、_metrics_sum、_metrics_histogram、_traces、_logs。",
-    "query_telemetry": "自由只读 DuckDB 查询：sql=一条 SELECT 或 WITH…SELECT，只引用上述原表或合法裸文件名；可选 parameters=[按?顺序的标量]、kind=metric|trace|log（混合来源必填）、limit=1..100。支持聚合、连接、窗口函数；注明指标单位及样本数。先查列名；含点字段用双引号。",
+    "query_telemetry": '自由只读 DuckDB 查询：sql=一条 SELECT 或 WITH…SELECT，只引用上述原表或合法裸文件名；可选 parameters=[按?顺序的标量]、kind=metric|trace|log（混合来源必填）、limit=1..100。支持聚合、连接、窗口函数；注明指标单位及样本数。先查列名；含点字段用双引号；勿用保留字 window 作未加引号别名（请用 win 或 "window"）。',
     "analyze_metrics": (
         "指标：operation=rank（每服务一项普通线索，观察到uptime重置或新实例时另附一项生命周期线索）|compare（各完整指标序列）|series（需component和metric）。"
-        "source=metrics|metrics_sum|metrics_histogram，component、metric、attrs={真实属性列:值}可选。"
+        "source=metrics|metrics_sum|metrics_histogram|all（all 仅用于 rank，一次横扫全部非空指标表并按指标前缀动态分组返回 top 偏差及各表独立可重放 SQL 证据），component、metric、attrs={真实属性列:值}可选。"
         "method=robust|zscore，threshold默认3，min_normal默认4，consecutive默认2。transform=auto；普通数值可level，"
         "Sum可level/rate，Histogram可snapshot_mean/interval_mean/observation_rate。normal_range、abnormal_range={start?,end?}是UTC半开区间；"
         "series可传window=normal|abnormal|both，给出每点转换后数值减正常中心。compare给出正常/异常样本数、均值、中位数、样本方差、最小/最大、"
@@ -44,7 +44,7 @@ TOOL_HELP = {
     ),
     "analyze_traces": "调用：operation=operations（分服务、操作及span类型统计）、operations_compare（两窗按服务/操作/span类型先完整聚合对齐再排序截断）、request（给trace_id展开同一请求）、pairs（实际跨服务父子）。operations_compare的window须为both或省略，可用normal_range/abnormal_range={start?,end?}、component、span_operation、span_kind、limit；返回两窗样本数、耗时、Span状态错误占比及变化、comparison_status和可回放证据。错误占比分母为状态可观测的Span，不是请求失败率；缺少对照、低样本、零基线不能直接判为根因；limit是对比结果总上限并按服务轮次展示。其他operation的window=normal|abnormal|both；both仅用于不指定trace_id的operations/pairs，两窗分别返回结果和证据编号，limit为每窗上限。duration_ms、mean_ms、p95_ms、parent_ms、child_ms均已经是毫秒，原始duration为纳秒。",
     "analyze_logs": "日志：operation=search（原文、时间、操作上下文）|compare（比较两个窗口模板频率）；可按component、trace_id、text、level、template查询，包括普通等级。search可选window=normal|abnormal|both、start/end。compare可选normal_range和abnormal_range。limit默认24。日志同时出现并不证明实际调用。",
-    "query_graph": "查邻居事实：component必填，window=abnormal|normal|both，direction=incoming（谁调它）|outgoing（它调谁）|both；可选start/end（子记录开始时间）、limit（每窗口1..100，默认80）。edges每行有caller、callee、window、evidence_refs。它只报告观测调用；传播可同向或反向。未查询另一窗口不等于另一窗口无边。",
+    "query_graph": "查邻居事实：component必填，window=abnormal|normal|both，direction=incoming（谁调它）|outgoing（它调谁）|both，include_compare默认true（window=both时附加两窗边级延迟/错误率/请求数对照）；可选start/end（子记录开始时间）、limit（每窗口1..100，默认80）。edges每行有caller、callee、window、evidence_refs；无边时附component_trace_coverage覆盖元数据。它只报告观测调用；传播可同向或反向。未查询另一窗口不等于另一窗口无边。",
     "replay_evidence": "按证据编号实际重跑原始十表上的SQL：evidence_ref=此前返回的E-…编号；返回kind,sql,rows和截断标记。证据引用只属于当前案例；SQL不引用内部缓存或临时索引。",
 }
 
@@ -98,17 +98,20 @@ def save(path, data):
 # 只开放分析所需的标量/聚合方法，不用“危险函数黑名单”代替只读边界。
 SAFE_FUNCTIONS = set(
     """ABS AVG MIN MAX SUM COUNT STDDEV STDDEV_SAMP STDDEV_POP VAR_SAMP VAR_POP VARIANCE VARIANCE_POP
-    MEDIAN MAD QUANTILE_CONT QUANTILE_DISC APPROX_QUANTILE PERCENTILE_CONT PERCENTILE_DISC
-    CORR COVAR_SAMP COVAR_POP REGR_SLOPE REGR_INTERCEPT ROUND FLOOR CEIL CEILING SQRT
-    EXP LN LOG LOG10 POWER POW SIGN MOD GREATEST LEAST COALESCE IFNULL NULLIF CASE IF
-    CAST TRY_CAST ISFINITE ISNAN COUNT_IF COUNTIF FIRST LAST ARG_MAX ARG_MIN BOOL_AND BOOL_OR
-    ANY_VALUE ROW_NUMBER RANK DENSE_RANK LAG LEAD NTILE PERCENT_RANK FIRST_VALUE LAST_VALUE
-    EXTRACT DATE_TRUNC TIMESTAMP_TRUNC DATETIME_TRUNC TIME_TO_UNIX EPOCH EPOCH_MS EPOCH_US EPOCH_NS
-    DATE_DIFF DATEDIFF TIME_BUCKET STRFTIME TIME_TO_STR STR_TO_TIME STRPTIME
-    LOWER UPPER TRIM LTRIM RTRIM LENGTH CHAR_LENGTH SUBSTRING SUBSTR REPLACE REGEXP_REPLACE
-    REGEXP_MATCHES REGEXP_LIKE REGEXP_EXTRACT CONTAINS STRPOS STARTS_WITH ENDS_WITH CONCAT
-    CONCAT_WS IF_NULL J_S_O_N_OBJECT JSON_OBJECT STRFTIME ARRAY_TO_STRING LIST_VALUE
-    ARRAY ARRAY_SIZE ARRAY_LENGTH LOGICAL_AND LOGICAL_OR AND OR""".split()
+    MEDIAN MAD QUANTILE QUANTILE_CONT QUANTILE_DISC APPROX_QUANTILE APPROX_COUNT_DISTINCT APPROX_DISTINCT
+    PERCENTILE_CONT PERCENTILE_DISC CORR COVAR_SAMP COVAR_POP REGR_SLOPE REGR_INTERCEPT
+    ROUND FLOOR CEIL CEILING SQRT EXP LN LOG LOG2 LOG10 POWER POW SIGN MOD WIDTH_BUCKET
+    GREATEST LEAST COALESCE IFNULL NULLIF CASE IF
+    CAST TRY_CAST ISFINITE ISNAN TYPEOF COUNT_IF COUNTIF FIRST LAST ARG_MAX ARG_MIN BOOL_AND BOOL_OR
+    ANY_VALUE STRING_AGG GROUP_CONCAT LIST ARRAY_AGG
+    ROW_NUMBER RANK DENSE_RANK LAG LEAD NTILE PERCENT_RANK CUME_DIST FIRST_VALUE LAST_VALUE NTH_VALUE
+    EXTRACT DATE_TRUNC TIMESTAMP_TRUNC DATETIME_TRUNC TIME_TO_UNIX EPOCH EPOCH_S EPOCH_MS EPOCH_US EPOCH_NS
+    TO_TIMESTAMP UNIX_TO_TIME AGE DATE_DIFF DATEDIFF TIME_BUCKET STRFTIME TIME_TO_STR STR_TO_TIME STRPTIME TRY_STRPTIME
+    LOWER UPPER TRIM LTRIM RTRIM LENGTH CHAR_LENGTH SUBSTRING SUBSTR LEFT RIGHT LPAD RPAD PAD REVERSE
+    REPLACE REGEXP_REPLACE REGEXP_MATCHES REGEXP_LIKE REGEXP_EXTRACT REGEXP_SPLIT_TO_ARRAY SPLIT_PART
+    CONTAINS STRPOS STARTS_WITH ENDS_WITH CONCAT CONCAT_WS IF_NULL
+    J_S_O_N_OBJECT JSON_OBJECT JSON_EXTRACT JSON_EXTRACT_STRING JSON_EXTRACT_SCALAR
+    ARRAY_TO_STRING LIST_VALUE LIST_CONTAINS ARRAY_CONTAINS ARRAY ARRAY_SIZE ARRAY_LENGTH LOGICAL_AND LOGICAL_OR AND OR""".split()
 )
 
 
@@ -208,6 +211,7 @@ class Telemetry:
 
     def close(self):
         with self.lock:
+            self.graph.close()
             self.db.close()
 
     def check_current(self):
@@ -459,6 +463,117 @@ class Telemetry:
             "evidence_refs": [ref],
         }
 
+    def _analyze_metrics_all(self, args):
+        """Schema-agnostic sweep across all nonempty metric tables with per-table replayable SQL refs."""
+        op = args.get("operation", "rank")
+        if op != "rank":
+            raise ValueError('source="all" 仅支持 operation="rank"；compare/series 请指定具体 source')
+        total_limit = self.limit(args)
+        per_source_limit = min(100, max(12, total_limit))
+        sources_summary = {}
+        all_refs = []
+        combined = []
+        any_truncated = False
+        tables_meta = self.catalog.get("tables", {})
+        for src in ("metrics", "metrics_sum", "metrics_histogram"):
+            n_rows = (tables_meta.get(f"normal_{src}") or {}).get("row_count", 0) or 0
+            a_rows = (tables_meta.get(f"abnormal_{src}") or {}).get("row_count", 0) or 0
+            if n_rows == 0 and a_rows == 0:
+                sources_summary[src] = {"status": "empty_table", "normal_rows": 0, "abnormal_rows": 0,
+                                        "returned_count": 0, "evidence_refs": []}
+                continue
+            sub_args = {**args, "source": src, "operation": "rank"}
+            sql, details = metric_sql(self, sub_args)
+            details.update(tool="analyze_metrics", component_filter=args.get("component"), window="both")
+            res = self._query_result("metric", sql, per_source_limit, details)
+            refs = list(res.get("evidence_refs", []))
+            all_refs.extend(r for r in refs if r not in all_refs)
+            any_truncated = any_truncated or bool(res.get("truncated"))
+            sources_summary[src] = {
+                "status": res.get("status"),
+                "normal_rows": n_rows,
+                "abnormal_rows": a_rows,
+                "returned_count": len(res.get("rows", [])),
+                "truncated": bool(res.get("truncated")),
+                "evidence_refs": refs,
+            }
+            for row in res.get("rows", []):
+                combined.append({**row, "_source_table": src, "_source_evidence_ref": refs[0] if refs else None})
+
+        def _rank_key(row):
+            lifecycle_flag = 1 if row.get("comparison_status") == "lifecycle_only" else 0
+            reset_bonus = 0 if row.get("lifecycle_signal") in {"possible_reset", "possible_new_instance"} else 1
+            no_persist = row.get("first_persistent_deviation") is None
+            peak = row.get("peak_deviation")
+            peak_score = -float(peak) if isinstance(peak, (int, float)) and math.isfinite(peak) else 1.0
+            return (lifecycle_flag and reset_bonus, no_persist, peak_score,
+                    str(row.get("service", "")), str(row.get("metric", "")))
+
+        combined.sort(key=_rank_key)
+        grouped = {}
+        for row in combined:
+            metric_name = str(row.get("metric") or "")
+            prefix = re.split(r"[._/]", metric_name, maxsplit=1)[0].lower() if metric_name else "unknown"
+            bucket = grouped.setdefault(prefix, [])
+            if len(bucket) < 3:
+                bucket.append({
+                    "service": row.get("service"),
+                    "metric": metric_name,
+                    "source": row.get("_source_table"),
+                    "peak_deviation": row.get("peak_deviation"),
+                    "relative_median_change": row.get("relative_median_change"),
+                    "lifecycle_signal": row.get("lifecycle_signal"),
+                    "comparison_status": row.get("comparison_status"),
+                    "evidence_ref": row.get("_source_evidence_ref"),
+                })
+        shown = combined[:total_limit]
+        return {
+            "status": "ok" if shown else "no_observations",
+            "kind": "metric",
+            "rows": shown,
+            "returned_count": len(shown),
+            "total_ranked_across_sources": len(combined),
+            "truncated": any_truncated or len(combined) > total_limit,
+            "sources": sources_summary,
+            "prefix_groups": grouped,
+            "evidence_refs": all_refs,
+            "details": {
+                "tool": "analyze_metrics",
+                "source": "all",
+                "operation": "rank",
+                "component_filter": args.get("component"),
+                "window": "both",
+            },
+            "note": "已横扫全部非空指标表；每张表分别保存独立可重放 SQL 证据编号，prefix_groups 仅按指标名首个分隔符前缀动态分组，不含预设指标权重。",
+        }
+
+    def service_table_coverage(self, component):
+        """Factual count of trace spans and nonempty tables containing component (zero vendor heuristics)."""
+        trace_counts = {}
+        present_tables = []
+        for tbl in TABLES:
+            rc = (self.catalog["tables"].get(tbl) or {}).get("row_count", 0) or 0
+            if tbl.endswith("_traces"):
+                key = "normal_spans" if tbl.startswith("normal_") else "abnormal_spans"
+                if rc == 0:
+                    trace_counts[key] = 0
+                    continue
+                svc_expr = service(self.columns(tbl))
+                cnt = self.db.execute(
+                    f"SELECT COUNT(*) FROM {tbl} WHERE {svc_expr}={lit(component)}"
+                ).fetchone()[0]
+                trace_counts[key] = int(cnt or 0)
+                if cnt:
+                    present_tables.append(tbl)
+            elif rc > 0:
+                svc_expr = service(self.columns(tbl))
+                found = self.db.execute(
+                    f"SELECT EXISTS(SELECT 1 FROM {tbl} WHERE {svc_expr}={lit(component)})"
+                ).fetchone()[0]
+                if found:
+                    present_tables.append(tbl)
+        return {**trace_counts, "present_in_tables": present_tables}
+
     def _query_result(self, kind, sql, limit, details):
         # 在独立执行 DuckDB 时也保持相同上界，同时多取一条检测截断。
         public = f"SELECT * FROM ({sql}) AS observations LIMIT {limit}"
@@ -670,15 +785,18 @@ class Telemetry:
                         raise ValueError("混合查询须指定来源中实际存在的 kind：metric、trace 或 log")
                     out = self._query_result(kind, public, self.limit(args), {"tables": sorted(used)})
                 elif name == "analyze_metrics":
-                    sql, details = metric_sql(self, args)
-                    details.update(
-                        tool="analyze_metrics",
-                        component_filter=args.get("component"),
-                        window=(
-                            args.get("window", "abnormal") if args.get("operation") == "series" else "both"
-                        ),
-                    )
-                    out = self._query_result("metric", sql, self.limit(args), details)
+                    if args.get("source") == "all":
+                        out = self._analyze_metrics_all(args)
+                    else:
+                        sql, details = metric_sql(self, args)
+                        details.update(
+                            tool="analyze_metrics",
+                            component_filter=args.get("component"),
+                            window=(
+                                args.get("window", "abnormal") if args.get("operation") == "series" else "both"
+                            ),
+                        )
+                        out = self._query_result("metric", sql, self.limit(args), details)
                 elif name == "analyze_logs":
                     out = self._query_result(
                         "log",

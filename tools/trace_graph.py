@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 
 def lit(value):
     """SQL 标量字面量；表/字段名一律来自运行时目录，绝不从这里拼成标识符。"""
@@ -30,8 +32,18 @@ class TraceGraph:
         self.t = telemetry
         self.windows = set()
         self.coverage = {}
+        self._tables = {}
         # 一次局部展开的范围与截断状态；不能把尚未展开的另一窗口/另一方向写成“没有边”。
         self.known_queries = {}
+
+    def close(self):
+        for window in list(self._tables):
+            try:
+                self.t.db.unregister("_idx_" + window)
+            except Exception:
+                pass
+        self._tables.clear()
+        self.windows.clear()
 
     def source_sql(self, window):
         table = window + "_traces"
@@ -60,9 +72,13 @@ class TraceGraph:
         if window in self.windows:
             return
         name = "_idx_" + window
-        self.t.db.execute(f"CREATE TEMP TABLE {name} AS " + self.source_sql(window))
-        for n, cols in [("id", "trace_id,span_id"), ("parent", "trace_id,parent_span_id"), ("svc", "svc")]:
-            self.t.db.execute(f"CREATE INDEX {name}_{n} ON {name}({cols})")
+        # 物化为内存 PyArrow 表注册给 DuckDB，绕开 DuckDB 1.5.x TEMP TABLE 在
+        # UncompressedStringStorage::StringScanPartial 下的原生访问违例 (0xc0000005)，
+        # 同时避免创建实际查询用不到的 ART 索引及额外内存占用。
+        cursor = self.t.db.execute(self.source_sql(window))
+        table = cursor.to_arrow_table() if hasattr(cursor, "to_arrow_table") else cursor.fetch_arrow_table()
+        self.t.db.register(name, table)
+        self._tables[window] = table
         # 记录“缺父”和“真正入口”的区别。没有找到父记录不能当作没有调用。
         summary = f"""SELECT count(*) AS indexed_rows,
           count(*) FILTER (WHERE identity_count>1) AS duplicate_identity_rows,
@@ -180,13 +196,90 @@ class TraceGraph:
                     )
                 )
                 edge["window_status"][w] = state
-        return {
+        out = {
             "edges": edges,
             "evidence_refs": refs,
             "windows": reviews,
             "truncated": any(r["truncated"] for r in reviews.values()),
             "note": "caller 调用 callee；游走方向、等待时间和故障影响方向另作判断。未匹配记录不是不存在依赖的证明。",
         }
+        include_compare = a.get("include_compare", True)
+        if window == "both" and include_compare is not False and edges:
+            out["edge_comparisons"] = self._compare_window_edges(edges)
+        if not edges and hasattr(self.t, "service_table_coverage"):
+            out["component_trace_coverage"] = self.t.service_table_coverage(component)
+        return out
+
+    @staticmethod
+    def _compare_window_edges(edges):
+        """Direction-neutral two-window delta per (caller, callee) edge (no extra SQL needed)."""
+        by_pair = {}
+        for edge in edges:
+            key = (edge["caller"], edge["callee"])
+            by_pair.setdefault(key, {})[edge["window"]] = edge
+        rows = []
+        for (caller, callee), pair_map in by_pair.items():
+            n = pair_map.get("normal")
+            b = pair_map.get("abnormal")
+            n_pairs = int(n["matched_pairs"]) if n and n.get("matched_pairs") is not None else 0
+            b_pairs = int(b["matched_pairs"]) if b and b.get("matched_pairs") is not None else 0
+            n_mean = n.get("mean_child_ms") if n else None
+            b_mean = b.get("mean_child_ms") if b else None
+            n_p95 = n.get("p95_child_ms") if n else None
+            b_p95 = b.get("p95_child_ms") if b else None
+            n_err = (float(n.get("child_error_records") or 0) / n_pairs) if n and n_pairs > 0 else None
+            b_err = (float(b.get("child_error_records") or 0) / b_pairs) if b and b_pairs > 0 else None
+            mean_delta = (b_mean - n_mean) if (n_mean is not None and b_mean is not None) else None
+            mean_ratio = (b_mean / n_mean) if (n_mean is not None and b_mean is not None and n_mean > 0) else None
+            p95_delta = (b_p95 - n_p95) if (n_p95 is not None and b_p95 is not None) else None
+            p95_ratio = (b_p95 / n_p95) if (n_p95 is not None and b_p95 is not None and n_p95 > 0) else None
+            pair_ratio = (b_pairs / n_pairs) if (n_pairs > 0 and b is not None) else None
+            err_delta = (b_err - n_err) if (n_err is not None and b_err is not None) else (
+                b_err if (n is None and b_err is not None) else (-n_err if (b is None and n_err is not None) else None)
+            )
+            status = "comparable" if (n and b) else ("only_abnormal" if b else "only_normal")
+            err_comp = abs(err_delta) * 10.0 if err_delta is not None else 0.0
+            lat_ratio_use = p95_ratio if (p95_ratio is not None and min(n_pairs, b_pairs) >= 3) else (
+                mean_ratio if (mean_ratio is not None and min(n_pairs, b_pairs) >= 3) else None
+            )
+            lat_comp = min(50.0, max(0.0, lat_ratio_use - 1.0)) if lat_ratio_use is not None else 0.0
+            vol_comp = abs(math.log((b_pairs + 1.0) / (n_pairs + 1.0))) if (n or b) else 0.0
+            pres_comp = 2.0 if status in ("only_abnormal", "only_normal") else 0.0
+            score = round(err_comp + lat_comp + vol_comp + pres_comp, 4)
+            has_anomaly = bool(
+                (err_delta is not None and abs(err_delta) >= 0.05)
+                or (lat_ratio_use is not None and lat_ratio_use >= 1.5)
+                or (pair_ratio is not None and (pair_ratio <= 0.5 or pair_ratio >= 2.0) and max(n_pairs, b_pairs) >= 5)
+                or status in ("only_abnormal", "only_normal")
+            )
+            ref_list = []
+            for item in (n, b):
+                if item:
+                    ref_list.extend(r for r in item.get("evidence_refs", []) if r not in ref_list)
+            rows.append({
+                "caller": caller,
+                "callee": callee,
+                "comparison_status": status,
+                "normal_pairs": n_pairs if n else None,
+                "abnormal_pairs": b_pairs if b else None,
+                "pair_ratio": round(pair_ratio, 4) if pair_ratio is not None else None,
+                "normal_mean_ms": round(n_mean, 3) if n_mean is not None else None,
+                "abnormal_mean_ms": round(b_mean, 3) if b_mean is not None else None,
+                "mean_ms_delta": round(mean_delta, 3) if mean_delta is not None else None,
+                "mean_ms_ratio": round(mean_ratio, 4) if mean_ratio is not None else None,
+                "normal_p95_ms": round(n_p95, 3) if n_p95 is not None else None,
+                "abnormal_p95_ms": round(b_p95, 3) if b_p95 is not None else None,
+                "p95_ms_delta": round(p95_delta, 3) if p95_delta is not None else None,
+                "p95_ms_ratio": round(p95_ratio, 4) if p95_ratio is not None else None,
+                "normal_error_rate": round(n_err, 4) if n_err is not None else None,
+                "abnormal_error_rate": round(b_err, 4) if b_err is not None else None,
+                "error_rate_delta": round(err_delta, 4) if err_delta is not None else None,
+                "has_anomaly": has_anomaly,
+                "anomaly_score": score,
+                "evidence_refs": ref_list,
+            })
+        rows.sort(key=lambda r: (-r["anomaly_score"], r["caller"], r["callee"]))
+        return rows
 
     def operations_compare(self, a):
         """先对完整窗口聚合并对齐，再按服务轮次和变化排序；证据 SQL 只引用原表。"""

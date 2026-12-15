@@ -10,6 +10,14 @@ def seed_round(case, requests):
     """首次及补充生成分别保存；补充轮接收实际退回原因，不能凭旧证据重复开工。"""
     n = len(case.rounds) + 1
     case.seed_agent.seed_round = n
+    raw_seed_cap = getattr(case.cfg, "seed_max_model_calls", None)
+    case.seed_agent.seed_round_calls = 0
+    case.seed_agent.seed_round_cap_reached = False
+    case.seed_agent.seed_round_cap = (
+        None if raw_seed_cap is None
+        else raw_seed_cap if n == 1
+        else min(raw_seed_cap, max(12, raw_seed_cap // 2))
+    )
     remaining = case.cfg.max_candidates - len(case.seeds)
     cap = min(remaining, case.cfg.initial_candidates) if n == 1 else remaining
     # Evidence returned with a reseed request is actually available to its consumer.
@@ -123,6 +131,18 @@ def seed_round(case, requests):
                             "truncated": bool(result.get("truncated", False)),
                             "windows": copy.deepcopy(result.get("windows", {})),
                             "edges": edges,
+                            **(
+                                {
+                                    "edge_comparisons": [
+                                        copy.deepcopy(row)
+                                        for row in result.get("edge_comparisons", [])
+                                        if isinstance(row, dict)
+                                        and seed["service"] in (row.get("caller"), row.get("callee"))
+                                    ]
+                                }
+                                if result.get("edge_comparisons")
+                                else {}
+                            ),
                         },
                     })
                 graph_handoffs[seed["seed_id"]] = observations
@@ -164,6 +184,8 @@ def seed_round(case, requests):
     budget = case.rt.budget.snapshot()
     if control["decision_required"]:
         handoff_trigger = "repeat_limit"
+    elif getattr(case.seed_agent, "seed_round_cap_reached", False):
+        handoff_trigger = "seed_round_cap"
     elif budget["tool_calls"] >= budget["max_tool_calls"]:
         handoff_trigger = "tool_budget_exhausted"
     else:

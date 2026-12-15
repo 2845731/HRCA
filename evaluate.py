@@ -1,99 +1,57 @@
-"""离线评估已结束的层级 RCA 批次；入口不参与推理，不读凭据，不调用模型。"""
+"""只读评测 v006 批次结果，生成标记为脚本生成的 Markdown 报告。
 
+用法：python evaluate.py --run-dir "结果批次目录" [--dataset-root "数据集目录"]
+也可用位置参数指定批次目录。仅已结束的案例进入分母；不调用大模型。
+"""
 import argparse
+import hashlib
 import json
 import sys
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
 
 sys.dont_write_bytecode = True
-from collections import Counter
-from pathlib import Path
-from filesystem import filesystem_path, atomic_write_text
-
-from reference import BASELINE, use_installed_runtime  # 只定位参考工程，不创建模型或读取密钥。
-
+from reference import use_installed_runtime
 if __name__ == "__main__":
     use_installed_runtime(__file__)
 import yaml
+from filesystem import filesystem_path
 from settings import RESULTS
 from contracts.agent_output import AgentRCAOutput
 from local_answer_contract import LEGACY_FORMAT, LOCAL_FORMAT, LocalAgentRCAOutput
 from data.parquet_store import ParquetStore
-from evaluation.sql_evidence import replay_evidence
 from scripts import paper_reference_scoring as metrics
 
-# 日常运行 python evaluate.py。None 自动选最近结束的 hierarchical_v1 批次。
-# 也可在命令行只传一个批次目录：python evaluate.py "D:/.../具体批次"
-RUN_DIRECTORY = None
-TERMINAL = {"completed", "completed_with_issues", "stopped", "interrupted"}
+TERMINAL_BATCH = {"completed", "completed_with_issues", "stopped", "interrupted"}
+FINISHED_CASE = {"completed", "partial", "technical_failure", "budget_exhausted"}
 ANSWER_STATUSES = {"completed", "partial", "budget_exhausted"}
-OUTCOME = ("EM", "Precision", "Recall", "F1", "AnySvc")
+OUTCOME = ("EM", "F1", "Precision", "Recall", "AnySvc")
 PROCESS = ("PR_positive", "PR_zero", "NodeF1", "EdgeF1")
+SYSTEMS = (("ts", "TrainTicket"), ("otel-demo", "OTel Demo"), ("hs", "Hotel Reservation"))
 
 
 def load(path):
     return json.loads(filesystem_path(path).read_text(encoding="utf-8-sig"))
 
 
+def file_hash(path):
+    path = filesystem_path(path)
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
 def latest_finished(directory):
     candidates = []
     for run in filesystem_path(directory).iterdir() if filesystem_path(directory).is_dir() else ():
-        meta, summary = run / "run_metadata.json", run / "summary.json"
-        if not (meta.is_file() and summary.is_file()):
-            continue
         try:
-            eligible = (
-                load(meta).get("pipeline") == "hierarchical_v1" and load(summary).get("status") in TERMINAL
-            )
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            continue  # 尚未写完或旧格式损坏的目录不是可自动选中的已结束批次。
-        if eligible:
-            candidates.append((summary.stat().st_mtime_ns, run.name, run))
+            meta, summary = load(run / "run_metadata.json"), load(run / "summary.json")
+            if meta.get("pipeline") == "hierarchical_v1" and summary.get("status") in TERMINAL_BATCH:
+                candidates.append((filesystem_path(run / "summary.json").stat().st_mtime_ns, run.name, run))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
     if not candidates:
-        raise ValueError(f"找不到已结束的 hierarchical_v1 批次：{directory}")
+        raise ValueError(f"未找到已结束的 hierarchical_v1 批次：{directory}")
     return max(candidates)[2]
-
-
-def label_context(directory):
-    # 保留旧 scripts/paper_reference_scoring.py 的标签投影；只调用其计分纯函数，
-    # 不调用附带文件摘要计算的 read()/truth()。注入记录只用于已有的网络端点约定。
-    label = load(directory / "label.json")
-    graph = load(directory / "causal_graph.json")
-    injection = load(directory / "injection.json")
-    roles = {"required", "optional", "not_effective"}
-    faults = []
-    norm = metrics.norm_service
-    for f in label["faults"]:
-        if f["role"] not in roles:
-            raise ValueError(f"未知根因标签角色：{f['role']}")
-        aliases = f.get("also_accept") or []
-        if isinstance(aliases, str):
-            aliases = [aliases]
-        endpoints, _ = metrics.network_endpoints(label, injection, f)
-        faults.append(
-            {
-                "role": f["role"],
-                "service": norm(f["service"]),
-                "services": {norm(s) for s in [f["service"], *aliases, *endpoints]},
-                "kind": metrics.norm_kind(f["chaos_type"]),
-            }
-        )
-    mapping = graph["component_to_service"]
-
-    def projected(group):
-        return {
-            norm(mapping[node["component"] if isinstance(node, dict) else node])
-            for node in graph.get(group, [])
-        } - metrics.LOAD
-
-    edges = clean_edges(label["service_edges"])
-    return {
-        "system": label["system"],
-        "applicable": label["process_applicable"],
-        "faults": faults,
-        "edges": edges,
-        "alarms": projected("alarm_nodes"),
-        "nodes": projected("nodes") | {s for edge in edges for s in edge},
-    }
 
 
 def clean_edges(pairs):
@@ -101,216 +59,256 @@ def clean_edges(pairs):
     return {pair for pair in pairs if pair[0] != pair[1] and not (set(pair) & metrics.LOAD)}
 
 
+def label_context(directory):
+    label, graph, injection = (load(directory / f) for f in ("label.json", "causal_graph.json", "injection.json"))
+    faults, network = [], []
+    for f in label["faults"]:
+        if f["role"] not in {"required", "optional", "not_effective"}:
+            raise ValueError(f"未知标签角色：{f['role']}")
+        aliases = f.get("also_accept") or []
+        if isinstance(aliases, str):
+            aliases = [aliases]
+        endpoints, source = metrics.network_endpoints(label, injection, f)
+        if source:
+            network.append({"source": source, "role": f["role"], "type": f["chaos_type"]})
+        kind = metrics.norm_kind(f["chaos_type"])
+        if kind.startswith("__unmapped__") or kind == "__unknown__":
+            raise ValueError(f"无法映射的真实故障类型：{f['chaos_type']}")
+        faults.append({"role": f["role"], "service": metrics.norm_service(f["service"]),
+                       "services": {metrics.norm_service(s) for s in [f["service"], *aliases, *endpoints]},
+                       "kind": kind})
+    mapping = graph["component_to_service"]
+    def projected(group):
+        return {metrics.norm_service(mapping[n["component"] if isinstance(n, dict) else n])
+                for n in graph.get(group, [])} - metrics.LOAD
+    edges = clean_edges(label["service_edges"])
+    return {"system": label["system"], "applicable": label["process_applicable"],
+            "faults": faults, "edges": edges, "alarms": projected("alarm_nodes"),
+            "nodes": projected("nodes") | {s for e in edges for s in e},
+            "network": network, "also_accept": sum(bool(f.get("also_accept")) for f in label["faults"])}
+
+
 def score_answer(answer, truth):
     roots = answer["root_causes"]
     typed = metrics.root_score(roots, truth["faults"], prediction_is_standard=True)
     service = metrics.root_score(roots, truth["faults"], typed=False)
-    outcome = {
-        "EM": float(typed["exact"]),
-        "Precision": typed["precision"],
-        "Recall": typed["recall"],
-        "F1": typed["f1"],
-        "AnySvc": float(bool(service["hit_services"])),
-    }
-    # 与旧 prediction.json 投影一致：所有根服务及所有预测边的端点，随后去掉测量端点。
-    raw_edges = [(e["from"], e["to"]) for e in answer["propagation"]]
-    nodes = {metrics.norm_service(s) for pair in raw_edges for s in pair}
-    nodes.update(metrics.norm_service(r["service"]) for r in roots)
-    nodes -= metrics.LOAD
-    edges = clean_edges(raw_edges)
+    outcome = {"EM": float(typed["exact"]), "Precision": typed["precision"],
+               "Recall": typed["recall"], "F1": typed["f1"], "AnySvc": float(bool(service["hit_services"]))}
+    edges = clean_edges((e["from"], e["to"]) for e in answer["propagation"])
+    # 过滤 loadgen 边之后才提取端点；额外保留正式答案中的根因节点。
+    nodes = ({metrics.norm_service(r["service"]) for r in roots} | {n for e in edges for n in e}) - metrics.LOAD
     if truth["applicable"]:
         hits = set(service["hit_services"]) - metrics.LOAD
-        process = {
-            "NodeF1": metrics.prf(nodes, truth["nodes"])["f1"],
-            "EdgeF1": metrics.prf(edges, truth["edges"])["f1"],
-        }
+        process = {"NodeF1": metrics.prf(nodes, truth["nodes"])["f1"],
+                   "EdgeF1": metrics.prf(edges, truth["edges"])["f1"]}
         for key, zero in (("PR_positive", False), ("PR_zero", True)):
             process[key] = float(any(metrics.reachable(s, truth["alarms"], edges, zero) for s in hits))
     else:
         process = dict.fromkeys(PROCESS)
-    counts = {k: typed[k] for k in ("tp", "fp", "fn", "ignored_optional")}
-    return {**outcome, **process}, counts
+    return {**outcome, **process}, {k: typed[k] for k in ("tp", "fp", "fn", "ignored_optional")}
 
 
-def grade_case(case, case_output, case_dir, batch_row, runtime, answer_format=LEGACY_FORMAT):
+def replay_sql(answer, case_dir, runtime):
+    """同一案例内相同 SQL 复用结果，仍按证据引用次数汇总。"""
+    store = ParquetStore(case_dir, runtime)
+    cache, counts = {}, Counter()
+    for category in ("root_causes", "propagation"):
+        for item in answer[category]:
+            for evidence in item["evidence"]:
+                sql = evidence["sql"]
+                if sql not in cache:
+                    try:
+                        cache[sql] = "OK" if store.query(sql, evidence_only=True)["has_rows"] else "EMPTY"
+                    except Exception:
+                        cache[sql] = "SQL_ERROR"
+                counts[cache[sql]] += 1
+    total = sum(counts.values())
+    return (counts["OK"] / total if total else 0.0), dict(counts), len(cache), total
+
+
+def grade_case(case, output, case_dir, record, runtime, answer_format):
     truth = label_context(case_dir)
-    manifest_path = filesystem_path(case_output / "run_manifest.json")
-    started = batch_row is not None or manifest_path.is_file()
-    row = {
-        "case": case,
-        "system": truth["system"],
-        "started": started,
-        "process_applicable": truth["applicable"],
-        "valid_answer": False,
-        "sql_query_counts": {},
-        "metrics": dict.fromkeys((*OUTCOME, *PROCESS, "SQLExec")),
-    }
-    if not started:
-        return dict(row, status="not_started")
-
-    # 运行失败、答案缺失或结构无效保留在已启动分母里：不能用空集合交集获得分数。
-    failure = {k: 0.0 for k in (*OUTCOME, "SQLExec")}
-    failure.update(dict.fromkeys(PROCESS, 0.0 if truth["applicable"] else None))
-    row["metrics"] = failure
-    row["status"] = (batch_row or {}).get("status", "manifest_missing")
-    if not manifest_path.is_file():
-        return dict(row, error="已启动但缺少 run_manifest.json")
+    status = record["status"]
+    row = {"case": case, "handle": record.get("case_handle", case), "system": truth["system"],
+           "status": status, "applicable": truth["applicable"], "valid": False,
+           "metrics": {k: 0.0 if k not in PROCESS or truth["applicable"] else None for k in (*OUTCOME, *PROCESS, "SQLExec")},
+           "sql_counts": {}, "sql_unique": 0, "sql_total": 0, "network": truth["network"],
+           "roles": dict(Counter(f["role"] for f in truth["faults"])), "also_accept": truth["also_accept"]}
+    if record.get("has_answer") is not True:
+        row["error"] = "批次摘要标记无正式答案"
+        return row
     try:
-        manifest = load(manifest_path)
-        row["status"] = manifest["status"]
-        if row["status"] not in ANSWER_STATUSES or manifest.get("has_answer") is not True:
-            return dict(row, error="案例未成功提交正式答案")
-        if batch_row and (
-            batch_row["status"] not in ANSWER_STATUSES or batch_row.get("has_answer") is not True
-        ):
-            return dict(row, error="批次未登记成功提交，不能把残留答案计为成功")
-        if answer_format == LEGACY_FORMAT:
-            answer_type = AgentRCAOutput
-        elif answer_format == LOCAL_FORMAT:
-            answer_type = LocalAgentRCAOutput
-        else:
-            raise ValueError(f"未知答案格式：{answer_format}")
-        answer = answer_type.model_validate(load(case_output / "agent_answer.json")).model_dump(
-            mode="json", by_alias=True
-        )
+        manifest, process = load(output / "run_manifest.json"), load(output / "process.json")
+        valid = (status in ANSWER_STATUSES and record.get("has_answer") is True
+                 and manifest.get("has_answer") is True and process.get("has_answer") is True
+                 and manifest.get("status") == process.get("status") == status)
+        if not valid:
+            row["error"] = "无可确认的正式答案（摘要、manifest、process 状态或答案标记不一致）"
+            return row
+        answer_class = {LEGACY_FORMAT: AgentRCAOutput, LOCAL_FORMAT: LocalAgentRCAOutput}[answer_format]
+        answer = answer_class.model_validate(load(output / "agent_answer.json")).model_dump(mode="json", by_alias=True)
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        return dict(row, error=f"缺少或无法验证正式输出：{exc}")
-
+        row["error"] = f"正式答案缺失或无效：{exc}"
+        return row
     scores, counts = score_answer(answer, truth)
-    sql = replay_evidence(answer, ParquetStore(case_dir, runtime), zero_evidence_score=0.0)
-    checks = [{k: v for k, v in item.items() if k != "sample"} for item in sql["items"]]
-    return dict(
-        row,
-        valid_answer=True,
-        metrics={**scores, "SQLExec": sql["sql_exec"]},
-        root_counts=counts,
-        sql_query_counts=dict(Counter(i["status"] for i in checks)),
-        sql_checks=checks,
-    )
+    sql, sql_counts, unique, total = replay_sql(answer, case_dir, runtime)
+    row.update(valid=True, metrics={**scores, "SQLExec": sql}, root_counts=counts,
+               sql_counts=sql_counts, sql_unique=unique, sql_total=total)
+    return row
 
 
-def means(rows, *, planned=False):
-    use = list(rows) if planned else [r for r in rows if r["started"]]
-
-    def group(keys, selected):
-        return {
-            "denominator": len(selected),
-            **{
-                k: sum((r["metrics"][k] or 0.0) for r in selected) / len(selected) if selected else None
-                for k in keys
-            },
-        }
-
-    return {
-        "outcome": group(OUTCOME, use),
-        "process": group(PROCESS, [r for r in use if r["process_applicable"]]),
-        "evidence": group(("SQLExec",), use),
-    }
+def pct(value):
+    return "—" if value is None else f"{value * 100:.2f}"
 
 
-def evaluate(run):
-    # 调度持批次锁，并在派发 worker 前持久化 running；残留 worker 也须验证此状态。
-    from batch_resume import batch_lock
+def avg(rows, key):
+    return sum(r["metrics"][key] for r in rows) / len(rows) if rows else None
+
+
+def md_cell(value):
+    return str(value).replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+
+
+def render_report(run, meta, summary, dataset_root, rows, excluded):
+    process = [r for r in rows if r["applicable"]]
+    valid = [r for r in rows if r["valid"]]
+    lines = ["# 运行评测结果（脚本生成）", "", f"- 结果目录：`{run}`",
+             f"- 数据集：`{dataset_root}`", f"- 批次状态：`{summary.get('status')}`；结果版本：`{summary.get('result_revision', 0)}`",
+             f"- 生成时间：{datetime.now().astimezone().isoformat(timespec='seconds')}",
+             f"- 已结束案例：{len(rows)}；正式答案：{len(valid)}；无正式答案：{len(rows)-len(valid)}；过程适用：{len(process)}；未结束或未派发：{len(excluded)}。",
+             "- 根因指标按已结束案例求平均；过程指标和主表 SQL Exec 按过程适用的已结束案例求平均。无正式答案计 0；未结束和未派发不进入分母。",
+             "- 本报告依据 [OpenRCA 2.0 论文](https://arxiv.org/abs/2606.27154) 和本地数据集说明计算，是本地复现结果而非官方 SDK 输出。", "",
+             "## 类似 Table 2：整体结果", "", "单位：%；主表 PR 要求至少一条传播边。", "",
+             "| 案例数 | EM | F1 | Precision | Recall | AnySvc | PR | Node F1 | Edge F1 | SQL Exec |",
+             "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    keys = [(rows, k) for k in OUTCOME] + [(process, k) for k in ("PR_positive", "NodeF1", "EdgeF1", "SQLExec")]
+    lines += ["| " + " | ".join([str(len(rows))] + [pct(avg(r, k)) for r, k in keys]) + " |", "",
+              "## 类似 Table 8：分系统结果", "",
+              "| 系统 | 已结束 | 有答案 | 过程案例 | EM | F1 | Precision | Recall | AnySvc | PR | Node F1 | Edge F1 | SQL Exec |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    groups = [(label, [r for r in rows if r["system"] == key]) for key, label in SYSTEMS]
+    extra = sorted({r["system"] for r in rows} - {key for key, _ in SYSTEMS})
+    groups += [(s, [r for r in rows if r["system"] == s]) for s in extra] + [("全部", rows)]
+    for name, group in groups:
+        pg = [r for r in group if r["applicable"]]
+        values = [str(len(group)), str(sum(r["valid"] for r in group)), str(len(pg))]
+        values += [pct(avg(group, k)) for k in OUTCOME] + [pct(avg(pg, k)) for k in ("PR_positive", "NodeF1", "EdgeF1", "SQLExec")]
+        lines.append("| " + md_cell(name) + " | " + " | ".join(values) + " |")
+    lines += ["", "## 运行状态与无答案", "", "| 状态 | 已结束案例 | 有正式答案 | 无正式答案 |", "|---|---:|---:|---:|"]
+    for status in sorted({r["status"] for r in rows}):
+        group = [r for r in rows if r["status"] == status]
+        n = sum(r["valid"] for r in group)
+        lines.append(f"| {md_cell(status)} | {len(group)} | {n} | {len(group)-n} |")
+    missing = [r for r in rows if not r["valid"]]
+    lines += ["", f"过程适用但无正式答案：{sum(r['applicable'] for r in missing)} 例。无答案案例：",
+              "", "| 案例编号 | 案例目录 | 状态 | 过程适用 | 原因 |", "|---|---|---|---|---|"]
+    for r in missing:
+        lines.append(f"| {md_cell(r['handle'])} | {md_cell(r['case'])} | {md_cell(r['status'])} | {'是' if r['applicable'] else '否'} | {md_cell(r.get('error', '未知'))} |")
+    if not missing:
+        lines.append("| 无 | — | — | — | — |")
+    if excluded:
+        lines += ["", "未结束或未派发案例不计入指标：", "", "| 案例编号或目录 | 状态 |", "|---|---|"]
+        lines += [f"| {md_cell(h)} | {md_cell(s)} |" for h, s in excluded]
+    lines += ["", "## PR 的两种口径", "", "| 系统 | 过程案例 | 至少一条传播边 | 允许零跳 |", "|---|---:|---:|---:|"]
+    for name, group in groups:
+        pg = [r for r in group if r["applicable"]]
+        values = [f"{pct(avg(pg, k))}%（{sum(int(r['metrics'][k]) for r in pg)} 例）" if pg else "—" for k in ("PR_positive", "PR_zero")]
+        lines.append(f"| {md_cell(name)} | {len(pg)} | {values[0]} | {values[1]} |")
+    lines += ["", "PR 使用命中的根因服务作为锚点，不要求故障类型正确；允许零跳表示根因服务本身为真实告警节点也可达。论文未明确限定零跳，本报告两种口径均展示；PR 并不要求路径逐边匹配真实图。", "",
+              "## SQL Exec 重放", "", "| 系统 | 过程案例：无答案计 0 | 仅有 SQL 证据的过程案例 | 全部已结束：无答案计 0 | 仅有 SQL 证据的已结束案例 |", "|---|---:|---:|---:|---:|"]
+    for name, group in groups:
+        pg = [r for r in group if r["applicable"]]
+        pg_sql = [r for r in pg if r["valid"] and r["sql_total"]]
+        g_sql = [r for r in group if r["valid"] and r["sql_total"]]
+        def cell(rr): return f"{pct(avg(rr, 'SQLExec'))}%（{len(rr)} 例）" if rr else "—"
+        lines.append(f"| {md_cell(name)} | {cell(pg)} | {cell(pg_sql)} | {cell(group)} | {cell(g_sql)} |")
+    for name, group in (("过程适用", process), ("全部已结束", rows)):
+        c = sum((Counter(r["sql_counts"]) for r in group), Counter())
+        lines += ["", f"{name}：OK {c['OK']}、EMPTY {c['EMPTY']}、SQL_ERROR {c['SQL_ERROR']}，共 {sum(c.values())} 次证据引用；按案例去重 SQL {sum(r['sql_unique'] for r in group)} 条。"]
+    zero_ev = sum(r["valid"] and not r["sql_total"] for r in rows)
+    lines += ["", f"有正式答案但无 SQL 证据：{zero_ev} 例。先逐案例计算非空执行成功比例，再取案例平均；缺失证据按 0 是本地约定。SQL 重放不判断结果是否支持结论。", "",
+              "## 标签、网络故障与计分规则", ""]
+    roles = sum((Counter(r["roles"]) for r in rows), Counter())
+    networks = [n for r in rows for n in r["network"]]
+    nc = Counter(n["type"] for n in networks)
+    absent = sum(n["source"] == "explicit_network_endpoints_unavailable" for n in networks)
+    lines += [f"- 故障角色记录：required {roles['required']}、optional {roles['optional']}、not_effective {roles['not_effective']}；`also_accept` {sum(r['also_accept'] for r in rows)} 条。required 必须识别；正确匹配 optional 不作根因误报；not_effective 不属于正确根因；also_accept 中的服务可接受。",
+              f"- 含网络故障案例：{sum(bool(r['network']) for r in rows)}；网络故障记录：{len(networks)}；未能明确提取双端点：{absent}。类型：" + ("、".join(f"{k} {v}" for k, v in sorted(nc.items())) or "无") + "。",
+              "- 网络规则两个明确端点可作为根因服务；故障类型仍需按论文 C.3 可观测类型匹配。未能明确提取端点的故障只使用标签原服务及 also_accept，不猜测容器端点。",
+              "- 服务名归一化；预测节点为过滤 loadgen 边后的端点与预测根因服务，真实节点为组件图投影与真实边端点；比较有向边并去除 loadgen 边。",
+              "- 数据集 process_applicable=false 的案例只评 outcome。SQL Exec 列为过程指标，主表相应使用过程适用案例；全案例 SQL 单列作为补充。",
+              "- 同一真实网络故障对应一个匹配；同时输出两个端点时，一对一匹配可能将额外预测计为误报。是否折叠重复端点、以及 optional 根因是否额外豁免图节点，论文和数据集未明确，本报告不额外放宽。",
+              "- 结果是逐案例计算后平均；无正式答案不使用未通过最终校验的中间候选。无结果或中断案例与已结束失败案例分开。", ""]
+    return "\n".join(lines)
+
+
+def evaluate(run, dataset_root=None):
     run = Path(run).resolve()
-    with batch_lock(run):
-        summary = load(run / "summary.json")
-        if any(row.get("status") in {"running", "interrupted"}
-               for row in summary.get("cases", []) if isinstance(row, dict)):
-            raise ValueError("批次包含运行中或中断的案例，请先断点继续或等待案例结束后再评估。")
-        return _evaluate_locked(run)
-
-
-def _evaluate_locked(run):
-    run = Path(run).resolve()
-    meta, summary = load(run / "run_metadata.json"), load(run / "summary.json")
-    if meta.get("pipeline") != "hierarchical_v1" or summary.get("status") not in TERMINAL:
-        raise ValueError("只评估已结束且 pipeline=hierarchical_v1 的运行。")
-    # 原批次没有版本字段时视为第 0 版；每次续跑或重跑会递增版本。
-    revision = summary.get("result_revision", 0)
-    if type(revision) is not int or revision < 0:
-        raise ValueError("批次 result_revision 必须是非负整数。")
+    meta_path, summary_path = run / "run_metadata.json", run / "summary.json"
+    before = {str(p): file_hash(p) for p in (meta_path, summary_path)}
+    meta, summary = load(meta_path), load(summary_path)
+    if meta.get("pipeline") != "hierarchical_v1" or summary.get("status") not in TERMINAL_BATCH:
+        raise ValueError("仅评测已停止或已结束的 hierarchical_v1 批次，运行中的批次请先停止。")
+    records = summary["cases"]
+    by_case = {r["case"]: r for r in records}
+    planned = meta["planned_cases"]
+    if (not isinstance(planned, list) or not planned or len(planned) != len(set(planned))
+        or any(not isinstance(c, str) or not c or Path(c).name != c or c in {".", ".."} for c in planned)
+        or len(by_case) != len(records) or not set(by_case) <= set(planned)):
+        raise ValueError("计划案例和批次记录不一致，无法安全评测。")
+    if any(r.get("status") == "running" for r in records):
+        raise ValueError("批次仍有 running 案例，请先停止运行。")
     answer_format = meta.get("answer_format", LEGACY_FORMAT)
     if answer_format not in (LEGACY_FORMAT, LOCAL_FORMAT):
         raise ValueError(f"未知答案格式：{answer_format}")
-    planned = meta["planned_cases"]
-    if (
-        not isinstance(planned, list)
-        or not planned
-        or any(not isinstance(c, str) or not c or Path(c).name != c or c in {".", ".."} for c in planned)
-        or len(set(planned)) != len(planned)
-    ):
-        raise ValueError("批次 planned_cases 不是有效、非重复的案例清单。")
-    records = summary["cases"]
-    by_case = {item["case"]: item for item in records}
-    if len(by_case) != len(records) or not set(by_case) <= set(planned):
-        raise ValueError("批次案例记录与计划清单不一致。")
-    cases_dir = (Path(meta["dataset_root"]) / "cases").resolve()
-    runtime = yaml.safe_load((BASELINE / "configs/runtime.yaml").read_text(encoding="utf-8"))
-    rows = []
-    for case in planned:
+    dataset_root = Path(dataset_root or meta["dataset_root"]).resolve()
+    case_dir = dataset_root / "cases"
+    if not filesystem_path(case_dir).is_dir():
+        raise ValueError(f"数据集 cases 目录不存在：{case_dir}")
+    runtime_path = Path(__file__).resolve().parent / "configs" / "runtime.yaml"
+    runtime = yaml.safe_load(filesystem_path(runtime_path).read_text(encoding="utf-8"))
+    rows, excluded = [], []
+    selected = [c for c in planned if c in by_case and by_case[c].get("status") in FINISHED_CASE]
+    for c in planned:
+        r = by_case.get(c)
+        if not r or r.get("status") not in FINISHED_CASE:
+            excluded.append(((r or {}).get("case_handle", c), (r or {}).get("status", "not_started")))
+    for index, case in enumerate(selected, 1):
+        output = run / case
+        for name in ("run_manifest.json", "process.json", "agent_answer.json"):
+            p = output / name
+            before[str(p)] = file_hash(p)
         try:
-            rows.append(grade_case(case, run / case, cases_dir / case, by_case.get(case), runtime, answer_format))
+            rows.append(grade_case(case, output, case_dir / case, by_case[case], runtime, answer_format))
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise ValueError(
-                f"评估器无法读取/处理案例 {case}；不将标签或数据读取错误当作诊断零分：{exc}"
-            ) from exc
-    started = sum(r["started"] for r in rows)
-    valid = sum(r["valid_answer"] for r in rows)
-    report = {
-        "run": str(run),
-        "source_result_revision": revision,
-        "dataset_root": str(cases_dir.parent),
-        "batch_status": summary["status"],
-        "answer_format": answer_format,
-        "planned": len(rows),
-        "started": started,
-        "not_started": len(rows) - started,
-        "valid_predictions": valid,
-        "started_without_valid_answer": started - valid,
-        "case_statuses": dict(Counter(r["status"] for r in rows)),
-        "score_unit": "0..1",
-        "started_case_means": means(rows),
-        "all_planned_conservative_means": means(rows, planned=True),
-        "sql_query_counts": dict(sum((Counter(r["sql_query_counts"]) for r in rows), Counter())),
-        "conventions": {
-            "reference": "旧实验 paper_reference_scoring 的服务规范化、故障类型表、网络端点、根因匹配、图集合与有向可达性。是本地口径，不是官方 SDK。",
-            "fault_kind": "数据集原始 chaos_type 按论文映射；正式答案的标准 fault_kind 原样比较，不重新映射。",
-            "labels": "required 必须命中；optional 匹配后不计错；仅匹配 not_effective 视为误报。类型未知不猜映射。",
-            "denominators": "主结果按已启动案例；失败/无正式输出记零。另列全部计划案例保守均值，未启动仅在该口径中记零。",
-            "process": "仅 process_applicable=true 进入传播分母；PR_positive 要求至少一条边，PR_zero 也接受根本身为告警。均按正确服务、不要求类型正确作为起点。",
-            "sql": "每个案例分别用新连接重放每条正式证据的 SQL，非空才计 OK。SQLExec 先按案例计分再求均值；无证据记 0。不判定 SQL 是否支持语义。",
-        },
-    }
-    out = run / "evaluation"
-    filesystem_path(out).mkdir(exist_ok=True)
-    # 评分可能耗时较长；期间重新运行或改变结果时，不保存过期评分。
-    latest = load(run / "summary.json")
-    if latest.get("status") not in TERMINAL or latest.get("result_revision", 0) != revision:
-        raise ValueError("评分期间批次结果发生变化，请待运行结束后重新评估。")
-    for name, data in (("cases.json", rows), ("summary.json", report)):
-        path = out / name
-        atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
-    # 此标记只由续跑入口创建。最新结果已评分时移除；旧批次无需标记。
-    marker = filesystem_path(out / "STALE.json")
-    if marker.is_file():
-        latest = load(run / "summary.json")
-        if latest.get("status") in TERMINAL and latest.get("result_revision", 0) == revision:
-            marker.unlink()
-    return report
+            raise ValueError(f"读取案例标签或计算指标失败 {case}：{exc}") from exc
+        if index % 25 == 0 or index == len(selected):
+            print(f"评测进度：{index}/{len(selected)}", flush=True)
+    if not rows:
+        raise ValueError("没有已结束案例，未生成报告。")
+    changed = [p for p, digest in before.items() if file_hash(p) != digest]
+    if changed:
+        raise RuntimeError(f"评测期间输入结果发生变化，未生成报告：{changed[0]}")
+    report = render_report(run, meta, summary, dataset_root, rows, excluded)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    path = run / f"评测结果_{stamp}_脚本生成.md"
+    with filesystem_path(path).open("x", encoding="utf-8", newline="\n") as f:
+        f.write(report)
+    return path
 
 
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("run_directory", nargs="?", type=Path, help="已结束批次目录；不填则使用文件顶部设置")
-    run = parser.parse_args().run_directory or RUN_DIRECTORY or latest_finished(RESULTS)
-    result = evaluate(run)
-    print(
-        f"评分目录：{Path(run).resolve() / 'evaluation'}；计划 {result['planned']}，"
-        f"已启动 {result['started']}，有效答案 {result['valid_predictions']}，未启动 {result['not_started']}。"
-    )
-    print(json.dumps(result["started_case_means"], ensure_ascii=False, indent=2))
+    parser.add_argument("run_directory", nargs="?", type=Path, help="结果批次目录（位置参数）")
+    parser.add_argument("--run-dir", type=Path, help="结果批次目录")
+    parser.add_argument("--dataset-root", type=Path, help="可选：覆盖批次元数据中的数据集根目录")
+    args = parser.parse_args()
+    if args.run_dir and args.run_directory:
+        parser.error("请只使用 --run-dir 或位置参数指定一个结果目录。")
+    path = evaluate(args.run_dir or args.run_directory or latest_finished(RESULTS), args.dataset_root)
+    print(f"评测报告已生成：{path}")
 
 
 if __name__ == "__main__":

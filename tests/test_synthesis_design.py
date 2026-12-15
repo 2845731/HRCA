@@ -274,7 +274,7 @@ class SynthesisDesignTests(unittest.TestCase):
         budget.enter_synthesis_final()
         for _ in range(1 + cfg.synthesis_final_max_retries):
             budget.model("synthesis")
-        self.assertEqual(budget.models, cfg.max_model_calls - cfg.synthesis_lookup_max +
+        self.assertEqual(budget.models, cfg.max_model_calls - cfg.synthesis_max_attempts +
                          1 + cfg.synthesis_final_max_retries)
 
     def test_lookup_preserves_final_calls_and_chain_holds(self):
@@ -619,7 +619,7 @@ class SynthesisDesignTests(unittest.TestCase):
 
     def test_lookup_returns_exact_originals_once_and_reports_unknown_ids(self):
         trajectory = trajectory_fixture()
-        case = SimpleNamespace(cfg=CONFIG, out=Path("."), chains={},
+        case = SimpleNamespace(cfg=replace(CONFIG, synthesis_lookup_max=8), out=Path("."), chains={},
                                rt=SimpleNamespace(records=Mock(), tele=Mock(), budget=Mock()))
         lookup, final = Mock(id="synthesis:lookup"), Mock(id="synthesis:final")
         lookup.synthesis_size.return_value = final.synthesis_size.return_value = {"fits": True}
@@ -670,7 +670,7 @@ class SynthesisDesignTests(unittest.TestCase):
 
     def test_lookup_rejects_single_and_combined_oversize_without_truncation(self):
         trajectory = trajectory_fixture()
-        case = SimpleNamespace(cfg=CONFIG, out=Path("."), chains={},
+        case = SimpleNamespace(cfg=replace(CONFIG, synthesis_lookup_max=8), out=Path("."), chains={},
                                rt=SimpleNamespace(records=Mock(), tele=Mock(), budget=Mock()))
         lookup, final = Mock(id="synthesis:lookup"), Mock(id="synthesis:final")
         def size(context):
@@ -710,7 +710,7 @@ class SynthesisDesignTests(unittest.TestCase):
              patch.object(synthesis, "Session", side_effect=[lookup, final]), \
              patch.object(synthesis, "export_selected_answer", return_value=({}, {})):
             _, _, report = synthesis.synthesize(case, {}, meta_returns_left=3)
-        self.assertEqual(lookup.step.call_count, 8)
+        self.assertEqual(lookup.step.call_count, CONFIG.synthesis_lookup_max)
         self.assertEqual(final.step.call_count, 2)
         first, second = [call.args[0] for call in final.step.call_args_list]
         self.assertEqual(first["phase"], "final")
@@ -718,7 +718,7 @@ class SynthesisDesignTests(unittest.TestCase):
         self.assertEqual(second["original_objects"], [])
         self.assertIn("不能回查", second["validation_feedback"][0]["message"])
         self.assertEqual((report["status"], report["lookup_calls"], report["formal_attempts"]),
-                         ("meta_review_requested", 8, 1))
+                         ("meta_review_requested", CONFIG.synthesis_lookup_max, 1))
 
     def test_real_session_json_feedback_does_not_linger(self):
         trajectory = trajectory_fixture()

@@ -1,7 +1,7 @@
-dataset_root: D:/GitHubMyReasearch/CausalRCA_Move_Edition/OpenRCA_v2_dataset_process_level_case
-results_root: results
+dataset_root: ./OpenRCA_v2_dataset
+results_root: result
 timezone: Asia/Shanghai
-# All values below are local engineering settings, not reported paper values.
+# 以下均为本地工程参数，不是论文报告的实验数值。
 recursion_limit: 1000
 case_concurrency: 1
 tool_concurrency: 4
@@ -12,7 +12,7 @@ duckdb_memory_limit: 1GB
 duckdb_threads: 2
 verify_data_hashes: true
 
-# Stop the batch only after the retry allowance for an API call is exhausted.
+# 仅在单次 API 调用的重试额度耗尽后才停止批次。
 api_error_policy: stop_batch
-# Legacy value retained for compatibility; retries are configured in llm_config.py.
+# 兼容旧值；重试次数在 llm_config.py 中配置。
 effective_max_api_retries: 5

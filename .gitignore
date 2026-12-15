@@ -1,15 +1,13 @@
 # ===== 密钥与本地环境（绝不提交）=====
 .env
 .env.*
+!.env.example
 *.key
 *.pem
 
-# ===== 运行结果（体积过大，不入库）=====
-# 目录保留（.gitkeep 占位），内容不上传
-Result/*
-!Result/.gitkeep
-results/*
-!results/.gitkeep
+# ===== 运行结果（体积过大，不入库；保留空目录占位）=====
+result/*
+!result/.gitkeep
 .runtime/
 
 # ===== Python 缓存与构建产物 =====

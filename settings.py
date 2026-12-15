@@ -11,8 +11,8 @@ BASELINE = PROJECT  # 契约、评测代码和配置已复制到当前版本。
 # 本轮使用过程指标错题集；case_names 为空时运行该数据集 cases 下的全部案例。
 # DATASET = WORKSPACE / "OpenRCA_v2_dataset_process_level_case"
 DATASET = WORKSPACE / "OpenRCA_v2_dataset"
-# 每批预测及其离线评分保存在本工程的 Result 下，与启动时的工作目录无关。
-RESULTS = PROJECT / "Result"
+# 每批预测及其离线评分保存在本工程的 result 下，与启动时的工作目录无关。
+RESULTS = PROJECT / "result"
 TRACE_BUCKET_SECONDS = 5  # 原参考配置的网格间隔，按版本独立维护。
 
 

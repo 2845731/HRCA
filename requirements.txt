@@ -1,10 +1,10 @@
-# 本机已有参考环境时无需安装；另建环境请使用 Python 3.11 或以上版本。
+# 运行环境：Python 3.11 或以上 / Python 3.11+
 duckdb>=1.5,<1.6
 sqlglot>=30,<31
 pyarrow>=21
 pandas>=2
-openai
-httpx[socks]
-python-dotenv
-PyYAML
+openai>=1.40
+httpx[socks]>=0.27
+python-dotenv>=1.0
+PyYAML>=6.0
 pydantic>=2,<3

@@ -1,74 +1,270 @@
-# V004 Lite Again
+# Hierarchical Causal RCA
 
-基于同级 `v004_from_original_baseline_lite_again` 的独立优化副本。源码、提示词、客户端、配置和运行结果均使用本目录；旧 V004 源文件不修改，旧 Result 未复制。
+面向微服务故障诊断的层次化多 Agent 根因分析框架（OpenRCA v2 过程级案例）。
+Hierarchical multi-agent root-cause analysis framework for microservice incident diagnosis (OpenRCA v2 process-level cases).
 
-当前保留 MiniMax-M3.1-Flash、原主备配置、推理强度，以及全部调查、审核、补查和综合预算。默认仍按原配置运行全部案例、8 个案例进程、4 个共享 HTTP 请求槽。
+![Architecture](docs/architecture.png)
 
-## 运行
+---
 
-在本目录打开 PowerShell：
+## 中文
 
-```powershell
-python -B run.py
+### 概述
+
+本仓库是层次化因果 RCA 的**精简开源实现**。故障发生后，框架在共享遥测数据（指标 / 调用链 / 日志）上组织一条从全局症状到证据化传播链的诊断流程，最终输出根因服务、故障类型与故障传播路径。
+
+框架由五个角色组成，逐层收敛假设：
+
+| 角色 | 职责 |
+| --- | --- |
+| **Seed Agent** | 解析观测症状，提出候选根因起点（例如超时 → 支付服务）。 |
+| **L1 Agent** | 每个候选起点一个 Agent，沿实际调用关系扩展候选传播链；只重建有证据支撑的边。 |
+| **L2 Agent** | 逐边审核链版本：核对调用方向、等待时间、竞争解释与候选根因类型，给出支持 / 回退建议。 |
+| **Meta Agent** | 汇总已审核版本，找出仍未解释的症状，决定补查方向或提交结案。 |
+| **Synthesis Agent** | 在已审核链上综合最终答案，保留被支持的路径前缀，输出根因与传播关系。 |
+
+所有角色的查询都通过只读取证工具访问同一份遥测数据；证据引用可复查，模型不得凭空生成调用关系或证据编号。
+
+### 目录结构
+
+```text
+.
+├── agents/          # Seed / L1 / L2 / Meta / Synthesis 及运行循环、上下文传输
+├── tools/           # 遥测查询工具（trace graph、指标特征、证据记录与校验）
+├── prompts/         # 各角色运行时提示词与故障类型说明
+├── clients/         # OpenAI 兼容模型客户端（重试、缓存、调用审计）
+├── contracts/       # Agent 输出的 Pydantic 契约
+├── data/            # 案例清单与 Parquet 遥测读取（DuckDB）
+├── evaluation/      # SQL 证据回放
+├── scripts/         # 参考评测指标
+├── shared/          # 时间网格工具
+├── storage/         # 结果序列化
+├── configs/         # 运行时参数（超时、行数上限、并发）
+├── docs/            # 架构图
+├── result/          # 运行输出（内容不入库，仅保留空目录）
+├── run.py           # 批次入口：新建、续跑、重跑
+├── evaluate.py      # 离线评测入口
+├── workflow.py      # 单案例的阶段编排
+├── settings.py      # 数据集路径、预算与开关
+├── llm_config.py    # 主备模型配置（密钥走环境变量）
+└── tests/           # 离线单元测试
 ```
 
-从任意目录运行：
+### 环境要求
 
-```powershell
-python -B "D:\GitHubMyReasearch\CausalRCA_Move_Edition\openrca_v2_causal hierarchy_RCA_codex\versions\v005_from_original_baseline_lite_again\run.py"
+- Python 3.11+
+- 可访问的 OpenAI 兼容 Chat Completions 接口
+
+```bash
+pip install -r requirements.txt
 ```
 
-结果自动写入本目录 `Result/`，不会写入原 V004 的结果目录。日常设置修改本目录 `settings.py`；模型参数在本目录 `llm_config.py`，认证配置沿用本目录复制的配置文件。
+### 配置
 
-离线评分：
+1. **密钥**：复制 `.env.example` 为 `.env` 并填写。`llm_config.PROVIDERS` 中每个 provider 都需要对应密钥，否则启动时直接报配置错误；如果只使用一个接口，请把 `PROVIDERS` 精简为一项。
 
-```powershell
-python -B evaluate.py
+   | 环境变量 | 说明 |
+   | --- | --- |
+   | `RCA_MINIMAX_API_KEY` | 主接口 |
+   | `RCA_MINIMAX_API_KEY_alpha` | 备用接口 1 |
+   | `RCA_MINIMAX_API_KEY_ye` | 备用接口 2 |
+
+2. **模型**：在 `llm_config.py` 中修改 `model`、`base_url`、超时与重试策略；顺序即调用优先级，备用接口只接管失败的这一次调用。
+
+3. **数据集与预算**：在 `settings.py` 中设置 `DATASET` 数据集根目录，以及案例并发、跳数、调用预算等；`RESULTS` 固定为项目下的 `result/`。
+
+4. **运行时参数**：`configs/runtime.yaml` 控制 SQL 查询超时、返回行数与 DuckDB 资源上限。
+
+### 数据准备
+
+数据集不随仓库分发。目录约定如下：
+
+```text
+<DATASET>/
+├── manifest.jsonl           # 每行一个案例：name、system 及标签字段
+└── cases/
+    └── <case_name>/         # 每个案例 10 张 Parquet 表
+        ├── normal_traces.parquet
+        ├── abnormal_traces.parquet
+        ├── normal_metrics.parquet
+        ├── abnormal_metrics.parquet
+        ├── normal_logs.parquet
+        ├── abnormal_logs.parquet
+        ├── normal_metrics_histogram.parquet
+        ├── abnormal_metrics_histogram.parquet
+        ├── normal_metrics_sum.parquet
+        └── abnormal_metrics_sum.parquet
 ```
 
-断点续跑仍沿用原功能，将路径替换为**本新项目**需要继续的批次目录：
+### 运行
 
-```powershell
-python -B run.py --resume --run-dir "本项目 Result 下的具体批次目录"
+```bash
+python run.py                                  # 新建批次，运行 settings.py 选定的案例
+python run.py --run-dir <批次目录> --resume     # 续跑失败及未派发案例
+python run.py --run-dir <批次目录> --case <案例>  # 重跑指定案例（可重复）
+python run.py --run-dir <批次目录> --rerun-status failed
 ```
 
-## 本次优化
+每个批次的输出位于 `result/<时间戳>_<模型名>/`：
 
-| 项目 | 行为 | 作用 |
-| --- | --- | --- |
-| 同请求精确去重 | 完全相同的大对象保留一份完整内容，其他位置引用；完整对象仍在本次请求中 | 减少重复输入，不删证据、不做摘要 |
-| 前缀缓存布局 | 稳定字段前置，变化状态和角色编号后置 | 争取提高服务端缓存命中；实际收益由接口返回量确认 |
-| SQL 错误反馈 | 失败时直接附相关原表字段/类型和修正提示 | 减少猜列名、重复纠错；不会自动改写 SQL |
-| 请求计量 | 分开记录排队时间、接口时间、服务端缓存和本地缓存 | 便于确认瓶颈和费用来源 |
-| 审计写盘 | 完整提示词在开始和结束保存，中间只更新小状态记录 | 减少本地写盘及重复序列化 |
-
-去重只修改模型输入的表示形式。状态和落盘证据仍使用原结构；模型输出仍必须通过原有证据、版本和语义校验。没有降低候选数、分支数、跳数、审核次数或补查预算，没有合并 Agent，没有删除停止前复核、family_review 或 SQL 证据重放。
-
-## 对照开关
-
-`settings.py` 新增：
-
-```python
-context_exact_dedup: bool = True
-context_prefix_cache: bool = True
-http_max_concurrent_requests: int = 4
+```text
+result/<run>/
+├── run_metadata.json      # 数据集、计划案例、模型配置
+├── effective_config.json  # 本次运行的完整配置快照
+├── summary.json           # 批次与案例状态汇总
+├── run.log                # 运行日志
+├── prompt_snapshot/       # 当次使用的提示词快照
+└── <case>/
+    ├── run_manifest.json
+    ├── process.json
+    ├── agent_answer.json  # 正式答案：根因与传播链
+    └── stages/            # L1/L2/Meta/Synthesis 的分阶段产物
 ```
 
-前两个开关可分别关闭，以比较同模型、同案例、同预算的结果。关闭后恢复对应的原输入表示/字段顺序；SQL 错误提示和审计计量仍保留。HTTP 请求槽位使用本版本 `.runtime/request_slots`，不同版本同时运行时，各版本并发上限分别生效。
+### 评测
 
-## 验证与限制
-
-- `verification/offline_tests.txt`：离线单元/集成检查记录，真实 HTTP 被拦截。
-- `verification/context_replay.json`：读取旧批次的已完成案例请求，逐条检查输入能否完整还原，并统计字符及 UTF-8 字节长度。
-- `verification/source_integrity.json`：原源码和配置的完整性检查、核心流程未变检查。
-- `LITE_AGAIN_CHANGES.md`：改动范围、计量定义和验证边界。
-
-已有请求的离线回放可以用下列命令重做；它不调用模型、不执行遥测查询、不修改源运行结果：
-
-```powershell
-python -B verify_lightweight.py --run-dir "旧批次或原 V004 的运行目录"
+```bash
+python evaluate.py result/<run> [--dataset-root <DATASET>]
 ```
 
-输入还原检查不等于真实模型准确率评测。当前未发起付费模型调用，不能声明 EM/F1 持平、确定的 token 节省率或实际加速比例。正式比较时需纳入失败案例，保持相同模型/数据/预算，并单独检查根因、传播指标和失败率。
+评测不调用模型、不改动诊断产物，仅回放可执行 SQL 证据并计算指标，输出 `评测结果_<时间戳>_脚本生成.md`。
 
-新项目独立于原 V004 目录；使用研究工作区的 `OpenRCA_v2_dataset` 和已安装 Python 依赖，未复制数据集或第三方环境。输出契约、离线评分模块、评分运行配置与时间网格配置已归入本版本。运行模型时读取本版本 `.env` 优先，缺失时回退到相应专用环境变量；模型参数来自本版本 `llm_config.py`。历史 `LITE_CHANGES.md` 是继承的旧版记录，本次变化以 `LITE_AGAIN_CHANGES.md` 为准。
+### 测试
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+测试全部离线运行，不访问网络、不写入 `result/`。
+
+---
+
+## English
+
+### Overview
+
+This repository is a **minimal open-source implementation** of hierarchical causal root-cause analysis. Given an incident, the framework runs a diagnostic process over shared telemetry (metrics, traces, logs) and finally reports the root-cause service, fault type, and fault-propagation path.
+
+Five roles progressively converge on a hypothesis:
+
+| Role | Responsibility |
+| --- | --- |
+| **Seed Agent** | Interprets observed symptoms and proposes candidate origins (e.g. timeouts → payment service). |
+| **L1 Agent** | One agent per candidate; extends candidate propagation chains along observed call relations, keeping only evidence-backed edges. |
+| **L2 Agent** | Reviews each chain revision edge by edge: call direction, waiting time, competing explanations, and fault type; recommends support or rollback. |
+| **Meta Agent** | Consolidates reviewed versions, locates still-unexplained symptoms, and decides follow-up investigations or closure. |
+| **Synthesis Agent** | Synthesizes the final answer from reviewed chains, preserving supported path prefixes. |
+
+All roles query the same telemetry through read-only evidence tools. Evidence references are replayable; models may not invent call relations or evidence identifiers.
+
+### Repository layout
+
+```text
+.
+├── agents/          # Seed / L1 / L2 / Meta / Synthesis, runtime loop, context transport
+├── tools/           # Telemetry tools (trace graph, metric features, evidence recording/validation)
+├── prompts/         # Runtime prompts per role and fault-kind guidance
+├── clients/         # OpenAI-compatible client (retry, cache, call audit)
+├── contracts/       # Pydantic output contracts
+├── data/            # Case manifest and Parquet telemetry access (DuckDB)
+├── evaluation/      # SQL evidence replay
+├── scripts/         # Reference evaluation metrics
+├── shared/          # Time-grid utilities
+├── storage/         # Result serialization
+├── configs/         # Runtime parameters (timeouts, row limits, concurrency)
+├── docs/            # Architecture figure
+├── result/          # Run outputs (ignored by git, empty folder kept)
+├── run.py           # Batch entry point: new run, resume, rerun
+├── evaluate.py      # Offline evaluation entry point
+├── workflow.py      # Per-case stage orchestration
+├── settings.py      # Dataset path, budgets, feature switches
+├── llm_config.py    # Primary/fallback model configuration (keys via env vars)
+└── tests/           # Offline unit tests
+```
+
+### Requirements
+
+- Python 3.11+
+- A reachable OpenAI-compatible Chat Completions endpoint
+
+```bash
+pip install -r requirements.txt
+```
+
+### Configuration
+
+1. **Keys** — copy `.env.example` to `.env` and fill it in. Every provider in `llm_config.PROVIDERS` must have a key, otherwise startup fails fast; if you use a single endpoint, trim `PROVIDERS` to one entry.
+
+   | Variable | Purpose |
+   | --- | --- |
+   | `RCA_MINIMAX_API_KEY` | Primary endpoint |
+   | `RCA_MINIMAX_API_KEY_alpha` | Fallback endpoint 1 |
+   | `RCA_MINIMAX_API_KEY_ye` | Fallback endpoint 2 |
+
+2. **Models** — edit `model`, `base_url`, timeouts, and retry policy in `llm_config.py`. Order defines priority; a fallback takes over only the failed call.
+
+3. **Dataset and budgets** — set `DATASET` (dataset root), case concurrency, hop limits, and call budgets in `settings.py`. `RESULTS` is fixed to the project-local `result/`.
+
+4. **Runtime parameters** — `configs/runtime.yaml` controls SQL timeouts, row limits, and DuckDB resource caps.
+
+### Dataset
+
+The dataset is not distributed with this repository. Expected layout:
+
+```text
+<DATASET>/
+├── manifest.jsonl           # One case per line: name, system, label fields
+└── cases/
+    └── <case_name>/         # Ten Parquet tables per case
+        ├── normal_traces.parquet
+        ├── abnormal_traces.parquet
+        ├── normal_metrics.parquet
+        ├── abnormal_metrics.parquet
+        ├── normal_logs.parquet
+        ├── abnormal_logs.parquet
+        ├── normal_metrics_histogram.parquet
+        ├── abnormal_metrics_histogram.parquet
+        ├── normal_metrics_sum.parquet
+        └── abnormal_metrics_sum.parquet
+```
+
+### Usage
+
+```bash
+python run.py                                  # New batch over the cases selected in settings.py
+python run.py --run-dir <run> --resume         # Resume failed and not-started cases
+python run.py --run-dir <run> --case <case>    # Rerun specific cases (repeatable)
+python run.py --run-dir <run> --rerun-status failed
+```
+
+Outputs are written to `result/<timestamp>_<model>/`:
+
+```text
+result/<run>/
+├── run_metadata.json      # Dataset, planned cases, model configuration
+├── effective_config.json  # Full configuration snapshot
+├── summary.json           # Batch and per-case status
+├── run.log                # Run log
+├── prompt_snapshot/       # Prompts used by this run
+└── <case>/
+    ├── run_manifest.json
+    ├── process.json
+    ├── agent_answer.json  # Final answer: root cause and propagation chain
+    └── stages/            # Per-stage artifacts of L1/L2/Meta/Synthesis
+```
+
+### Evaluation
+
+```bash
+python evaluate.py result/<run> [--dataset-root <DATASET>]
+```
+
+Evaluation makes no model calls and does not modify diagnosis artifacts; it replays executable SQL evidence, computes metrics, and writes `评测结果_<timestamp>_脚本生成.md`.
+
+### Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+All tests run offline: no network access and no writes into `result/`.

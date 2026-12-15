@@ -17,7 +17,7 @@ from unittest.mock import Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agents import meta, synthesis
 from agents.loop import Runtime, Session, StageFailure, prompt
-from output_contract import EvidenceSelectionError, export_answer, export_selected_answer
+from output_contract import EvidenceSelectionError, export_selected_answer
 from local_answer_contract import LocalAgentRCAOutput
 from progress_display import render_event
 from settings import CONFIG
@@ -177,7 +177,7 @@ class MetaTests(unittest.TestCase):
         self.assertFalse(self.case.meta_selection_report["used_partial_selection"])
         self.assertEqual(len(self.case.meta_selection_report["resolved_issues"]), 2)
 
-    def test_nine_failed_selections_retain_partial_then_export(self):
+    def test_nine_failed_selections_retain_partial(self):
         self.case.rt.model.call.return_value = self.bad
         result = meta.arbitrate_legacy(self.case)
         self.assertEqual(self.case.rt.model.call.call_count, 9)
@@ -185,15 +185,6 @@ class MetaTests(unittest.TestCase):
         self.assertTrue(self.case.meta_selection_report["used_partial_selection"])
         self.assertEqual(len(result["propagation"]), 2)
         self.assertNotEqual(result["reason"], self.bad["reason"])
-        answer = {
-            group: [
-                {**{k: v for k, v in item.items() if k != "evidence_refs"},
-                 "evidence": [{"kind": "trace", "sql": "SELECT * FROM abnormal_traces", "claim": "Fixture evidence"}]}
-                for item in result[group]
-            ] for group in ("root_causes", "propagation")
-        }
-        export_answer(self.case.out, answer, result, self.case.rt.tele, list(self.case.chains.values()))
-        self.assertTrue((self.case.out / "agent_answer.json").is_file())
 
     def test_program_assembly_preserves_selection_and_reuses_shared_ref(self):
         selection = copy.deepcopy(self.good)

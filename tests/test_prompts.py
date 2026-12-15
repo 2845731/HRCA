@@ -219,6 +219,7 @@ class SeedHandoffProgressTests(unittest.TestCase):
                     session.consecutive_repeats = CONFIG.max_consecutive_repeated_queries
                 case = SimpleNamespace(
                     cfg=CONFIG, rt=rt, seed_agent=session, rounds=[], seeds=[], symptoms=[],
+                    register_symptoms=Mock(), resolve_request=Mock(),
                 )
                 with patch("agents.seed.report") as report:
                     result = seed.seed_round(case, [])

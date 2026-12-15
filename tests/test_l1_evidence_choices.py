@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 from agents import l1, l2, meta, seed, synthesis
 from agents.loop import EvidenceChoices, Invalid, Session, StageFailure
-from settings import CONFIG, BASELINE, DATASET, REFERENCE, WORKSPACE
+from settings import CONFIG
 from test_sql_evidence import conclusion_reply, synthesis_reply, write_fixture
 from workflow import Incident
 
@@ -34,12 +34,6 @@ class EvidenceChoiceTests(unittest.TestCase):
 
     def catalog(self):
         return self.walker.evidence_choices.available(self.walker.seen)
-
-    def test_workspace_dependencies_resolve_for_this_version(self):
-        self.assertEqual(WORKSPACE, Path(__file__).resolve().parents[4])
-        self.assertTrue((BASELINE / "contracts/agent_contract.txt").is_file())
-        self.assertTrue((REFERENCE / "scripts/paper_reference_scoring.py").is_file())
-        self.assertTrue((DATASET / "cases").is_dir())
 
     def test_choices_stable_parallel_and_scoped_to_current_seen(self):
         initial = self.catalog()

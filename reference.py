@@ -1,49 +1,15 @@
-"""原项目适配边界。模型参数在本项目配置，复用已有重试、审计和输出契约。"""
+"""用本项目配置组装模型客户端，复用客户端的重试、审计与输出契约。"""
 
-import importlib.util
 import json
 import os
-import subprocess
-import sys
 from pathlib import Path
-from settings import BASELINE, PROJECT
+from settings import PROJECT
 
 _MALFORMED_ERRORS = {
     "LLM 思考内容未完整结束；不能将其当成最终答案",
     "LLM 只返回了思考内容，没有最终答案",
     "LLM 返回了空内容",
 }
-
-
-def prepare_imports():
-    """优先用当前环境；本机默认 Anaconda 与参考 .venv 同版本，可复用已装包。"""
-    for root in (PROJECT,):
-        if str(root) not in sys.path:
-            sys.path.append(str(root))
-    venv = BASELINE / ".venv"
-    cfg = venv / "pyvenv.cfg"
-    if os.name == "nt" and cfg.is_file():
-        fields = dict(line.split(" = ", 1) for line in cfg.read_text().splitlines() if " = " in line)
-        same_version = fields.get("version", "").split(".")[:2] == list(map(str, sys.version_info[:2]))
-        if same_version:
-            packages = venv / "Lib/site-packages"
-            if str(packages) not in sys.path:
-                sys.path.append(str(packages))
-            if Path(sys.prefix) == venv and not importlib.util.find_spec("pandas"):
-                sys.path.append(str(Path(sys.base_prefix) / "Lib/site-packages"))
-
-
-prepare_imports()
-
-
-def use_installed_runtime(script):
-    """供两个无参数入口使用。缺少分析库时切换到已有环境，不安装或修改任何包。"""
-    if all(importlib.util.find_spec(name) for name in ("duckdb", "sqlglot", "pyarrow", "pandas")):
-        return
-    runtime = BASELINE / ".venv/Scripts/python.exe"
-    if runtime.is_file() and runtime.resolve() != Path(sys.executable).resolve():
-        raise SystemExit(subprocess.call([str(runtime), "-B", str(Path(script).resolve()), *sys.argv[1:]]))
-    raise SystemExit("缺少分析依赖，请使用 README 指定的本机 Python 或安装 requirements.txt。")
 
 
 def load_project_client(runtime_context=None):

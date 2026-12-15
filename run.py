@@ -22,11 +22,9 @@ import uuid
 
 from settings import CONFIG, DATASET, PROJECT, RESULTS, Settings
 from filesystem import filesystem_path, preflight_result_path
-from reference import Model, use_installed_runtime
+from reference import Model
 from llm_config import PROVIDERS, public_config_summary
 
-if __name__ == "__main__":
-    use_installed_runtime(__file__)
 from output_contract import save_json
 from local_answer_contract import LOCAL_FORMAT
 from progress import BatchProgress, case_output

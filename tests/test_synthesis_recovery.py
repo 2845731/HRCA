@@ -5,7 +5,7 @@ import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from agents import meta, synthesis
 from agents.loop import StageFailure
@@ -130,7 +130,7 @@ class SynthesisRecoveryTests(unittest.TestCase):
     def test_three_returns_preserve_reason_and_include_all_prior_history(self):
         case = workflow.Incident.__new__(workflow.Incident)
         case.cfg, case.out = CONFIG, Path(".")
-        case.rt = SimpleNamespace(records=Mock(), budget=Mock(), handle="fixture")
+        case.rt = SimpleNamespace(records=MagicMock(), budget=Mock(), handle="fixture")
         case.rt.budget.can_recovery.return_value = True
         case.rt.budget.snapshot.return_value = {}
         case.meta = SimpleNamespace(id="meta:arbitrate")
@@ -138,6 +138,7 @@ class SynthesisRecoveryTests(unittest.TestCase):
         case.ordered = Mock(return_value=[])
         case.counts = Mock(return_value={})
         case.followups, case.investigation_stops, case.requests = [], [], []
+        case.symptoms = []
         case.rounds, case.recovery_history = [], []
         case.finalize_only, case.meta_selection_report = False, {}
         case.meta_conclusion, case.synthesis_report = {}, {}

@@ -4,12 +4,10 @@ import json
 from pathlib import Path
 from filesystem import atomic_write_text
 
-from reference import BASELINE  # 同时注册本机参考工程的导入路径
-from contracts.agent_output import AgentRCAOutput, FaultKind
+from contracts.agent_output import FaultKind
 from local_answer_contract import LocalAgentRCAOutput
 
 FAULT_KINDS = tuple(item.value for item in FaultKind)
-OFFICIAL_CONTRACT = (BASELINE / "contracts/agent_contract.txt").read_text(encoding="utf-8")
 
 
 class EvidenceSelectionError(ValueError):
@@ -30,38 +28,6 @@ def _items_by_key(items, keys):
     if len(indexed) != len(items):
         raise ValueError(f"同一答案重复列出相同的 {keys}")
     return indexed
-
-
-def export_answer(case_output: Path, answer: dict, selection: dict, telemetry, chains: list) -> dict:
-    """正式结果只允许使用为该根因/边锁定的证据，不接受来自别的条目的碰巧可执行的 SQL。"""
-    validated = AgentRCAOutput.model_validate(answer).model_dump(mode="json", by_alias=True)
-    services = telemetry.service_names()
-    replayed = {}
-    for group, keys in (("root_causes", ("service", "fault_kind")), ("propagation", ("from", "to"))):
-        locked = _items_by_key(selection[group], keys)
-        actual = _items_by_key(validated[group], keys)
-        if actual.keys() != locked.keys():
-            raise ValueError(f"{group} 与 Meta 已锁定选择不一致，不得在综合阶段增删或改名")
-        for key, claim in actual.items():
-            names = key[:1] if group == "root_causes" else key
-            if any(name not in services for name in names):
-                raise ValueError(f"正式结果出现未在遥测中观察到的服务：{names}")
-            allowed = set()
-            for ref in locked[key]["evidence_refs"]:
-                if ref not in replayed:
-                    replayed[ref] = telemetry.verify(ref)
-                proof = replayed[ref]
-                if proof["rows"]:
-                    allowed.add((proof["kind"], proof["sql"].strip()))
-            for proof in claim["evidence"]:
-                if (proof["kind"], proof["sql"].strip()) not in allowed:
-                    raise ValueError(f"{key} 的证据必须逐字使用为该判断实际执行且返回行的 SQL")
-            if group == "propagation" and not any(
-                e["kind"] in ("trace", "metric") for e in claim["evidence"]
-            ):
-                raise ValueError(f"传播边 {key} 不能只有日志证据")
-
-    return _save_outputs(case_output, validated, selection, chains, replayed)
 
 
 def export_selected_answer(case_output: Path, selection: dict, telemetry, chains: list, *, synthesized=False):

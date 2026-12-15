@@ -1,4 +1,4 @@
-"""只读评测 v006 批次结果，生成标记为脚本生成的 Markdown 报告。
+"""只读评测一个批次的运行结果，生成标记为脚本生成的 Markdown 报告。
 
 用法：python evaluate.py --run-dir "结果批次目录" [--dataset-root "数据集目录"]
 也可用位置参数指定批次目录。仅已结束的案例进入分母；不调用大模型。
@@ -12,14 +12,10 @@ from datetime import datetime
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from reference import use_installed_runtime
-if __name__ == "__main__":
-    use_installed_runtime(__file__)
 import yaml
 from filesystem import filesystem_path
 from settings import RESULTS
-from contracts.agent_output import AgentRCAOutput
-from local_answer_contract import LEGACY_FORMAT, LOCAL_FORMAT, LocalAgentRCAOutput
+from local_answer_contract import LOCAL_FORMAT, LocalAgentRCAOutput
 from data.parquet_store import ParquetStore
 from scripts import paper_reference_scoring as metrics
 
@@ -126,7 +122,7 @@ def replay_sql(answer, case_dir, runtime):
     return (counts["OK"] / total if total else 0.0), dict(counts), len(cache), total
 
 
-def grade_case(case, output, case_dir, record, runtime, answer_format):
+def grade_case(case, output, case_dir, record, runtime):
     truth = label_context(case_dir)
     status = record["status"]
     row = {"case": case, "handle": record.get("case_handle", case), "system": truth["system"],
@@ -145,8 +141,8 @@ def grade_case(case, output, case_dir, record, runtime, answer_format):
         if not valid:
             row["error"] = "无可确认的正式答案（摘要、manifest、process 状态或答案标记不一致）"
             return row
-        answer_class = {LEGACY_FORMAT: AgentRCAOutput, LOCAL_FORMAT: LocalAgentRCAOutput}[answer_format]
-        answer = answer_class.model_validate(load(output / "agent_answer.json")).model_dump(mode="json", by_alias=True)
+        answer = LocalAgentRCAOutput.model_validate(
+            load(output / "agent_answer.json")).model_dump(mode="json", by_alias=True)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         row["error"] = f"正式答案缺失或无效：{exc}"
         return row
@@ -258,8 +254,8 @@ def evaluate(run, dataset_root=None):
         raise ValueError("计划案例和批次记录不一致，无法安全评测。")
     if any(r.get("status") == "running" for r in records):
         raise ValueError("批次仍有 running 案例，请先停止运行。")
-    answer_format = meta.get("answer_format", LEGACY_FORMAT)
-    if answer_format not in (LEGACY_FORMAT, LOCAL_FORMAT):
+    answer_format = meta.get("answer_format", LOCAL_FORMAT)
+    if answer_format != LOCAL_FORMAT:
         raise ValueError(f"未知答案格式：{answer_format}")
     dataset_root = Path(dataset_root or meta["dataset_root"]).resolve()
     case_dir = dataset_root / "cases"
@@ -279,7 +275,7 @@ def evaluate(run, dataset_root=None):
             p = output / name
             before[str(p)] = file_hash(p)
         try:
-            rows.append(grade_case(case, output, case_dir / case, by_case[case], runtime, answer_format))
+            rows.append(grade_case(case, output, case_dir / case, by_case[case], runtime))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise ValueError(f"读取案例标签或计算指标失败 {case}：{exc}") from exc
         if index % 25 == 0 or index == len(selected):

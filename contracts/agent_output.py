@@ -1,6 +1,5 @@
 from enum import Enum
-from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict
 
 
 class FaultKind(str, Enum):
@@ -33,33 +32,3 @@ class FaultKind(str, Enum):
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
-
-
-class Evidence(StrictModel):
-    kind: Literal["metric", "trace", "log"]
-    sql: str = Field(min_length=1)
-    claim: str = Field(min_length=1)
-
-    @field_validator("claim")
-    @classmethod
-    def word_limit(cls, value):
-        if len(value.split()) > 20:
-            raise ValueError("claim exceeds 20 whitespace-delimited words")
-        return value
-
-
-class RootCause(StrictModel):
-    service: str = Field(min_length=1)
-    fault_kind: FaultKind
-    evidence: list[Evidence] = Field(min_length=1)
-
-
-class Propagation(StrictModel):
-    from_service: str = Field(alias="from", min_length=1)
-    to: str = Field(min_length=1)
-    evidence: list[Evidence] = Field(min_length=1)
-
-
-class AgentRCAOutput(StrictModel):
-    root_causes: list[RootCause]
-    propagation: list[Propagation]

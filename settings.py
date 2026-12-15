@@ -4,13 +4,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent
-# 版本快照位于 项目/versions/版本名；原项目仍位于工作区的直接子目录。
-WORKSPACE = PROJECT.parents[2] if PROJECT.parent.name == "versions" else PROJECT.parent
-REFERENCE = PROJECT  # 保留兼容名称，运行资源和槽目录属于当前版本。
-BASELINE = PROJECT  # 契约、评测代码和配置已复制到当前版本。
-# 本轮使用过程指标错题集；case_names 为空时运行该数据集 cases 下的全部案例。
-# DATASET = WORKSPACE / "OpenRCA_v2_dataset_process_level_case"
-DATASET = WORKSPACE / "OpenRCA_v2_dataset"
+# 数据集默认取工程同级目录；也可直接改成任意数据集根目录。
+DATASET = PROJECT.parent / "OpenRCA_v2_dataset"
 # 每批预测及其离线评分保存在本工程的 result 下，与启动时的工作目录无关。
 RESULTS = PROJECT / "result"
 TRACE_BUCKET_SECONDS = 5  # 原参考配置的网格间隔，按版本独立维护。

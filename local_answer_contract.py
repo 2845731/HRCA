@@ -1,13 +1,11 @@
-"""本版本的无 claim 答案格式；论文原格式仍由参考工程单独提供。"""
+"""正式答案契约：根因与传播边都必须携带可回放的 SQL 证据。"""
 
 from typing import Literal
 
 from pydantic import Field
-from reference import BASELINE  # noqa: F401，注册参考格式的导入路径
 from contracts.agent_output import FaultKind, StrictModel
 
 
-LEGACY_FORMAT = "paper_agent_rca_v2"
 LOCAL_FORMAT = "local_no_claim_v1"
 
 

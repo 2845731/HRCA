@@ -1,10 +1,7 @@
-# 运行环境：Python 3.11 或以上 / Python 3.11+
+# Python 3.11+
 duckdb>=1.5,<1.6
-sqlglot>=30,<31
 pyarrow>=21
-pandas>=2
-openai>=1.40
-httpx[socks]>=0.27
-python-dotenv>=1.0
-PyYAML>=6.0
+sqlglot>=30,<31
+openai>=1.55.3,<3
 pydantic>=2,<3
+python-dotenv>=1,<2

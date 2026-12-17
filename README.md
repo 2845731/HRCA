@@ -1,270 +1,129 @@
-# Hierarchical Causal RCA
+# HRCA · Hierarchical Causal Root Cause Analysis
 
-面向微服务故障诊断的层次化多 Agent 根因分析框架（OpenRCA v2 过程级案例）。
-Hierarchical multi-agent root-cause analysis framework for microservice incident diagnosis (OpenRCA v2 process-level cases).
+[中文](#中文) · [English](#english)
 
-![Architecture](docs/architecture.png)
+HRCA 对比微服务正常和异常时段的指标、调用链与日志，找出可能的根因服务、故障类型和传播路径，并为每项判断附上可复查的查询语句。
 
----
+HRCA compares metrics, traces and logs from normal and incident windows to identify likely root causes, fault types and propagation paths. Each finding includes the queries behind it.
+
+[![HRCA 架构：候选生成、路径调查、逐段审核、补查与综合诊断 / HRCA architecture: candidate origins, path investigation, review, follow-up and synthesis](assets/architecture.png)](assets/architecture.png)
 
 ## 中文
 
-### 概述
+### 如何判断故障传播方向
 
-本仓库是层次化因果 RCA 的**精简开源实现**。故障发生后，框架在共享遥测数据（指标 / 调用链 / 日志）上组织一条从全局症状到证据化传播链的诊断流程，最终输出根因服务、故障类型与故障传播路径。
+图中，结账服务（C）调用支付服务（P）。如果支付变慢，结账就可能等得更久。调用方向是 **C → P**，故障影响却可能沿 **P → C** 传播。要判断这条路径是否成立，还得看结账服务自身的处理时间、其他下游调用和请求量是否也发生了变化。
 
-框架由五个角色组成，逐层收敛假设：
-
-| 角色 | 职责 |
+| 角色 | 处理过程 |
 | --- | --- |
-| **Seed Agent** | 解析观测症状，提出候选根因起点（例如超时 → 支付服务）。 |
-| **L1 Agent** | 每个候选起点一个 Agent，沿实际调用关系扩展候选传播链；只重建有证据支撑的边。 |
-| **L2 Agent** | 逐边审核链版本：核对调用方向、等待时间、竞争解释与候选根因类型，给出支持 / 回退建议。 |
-| **Meta Agent** | 汇总已审核版本，找出仍未解释的症状，决定补查方向或提交结案。 |
-| **Synthesis Agent** | 在已审核链上综合最终答案，保留被支持的路径前缀，输出根因与传播关系。 |
+| Seed · 提出候选 | 从超时、任务停滞等症状出发，查询正常和异常时段的数据，提出候选根因服务。 |
+| L1 · 调查路径 | 从每个候选服务出发，沿实际观测到的服务调用关系调查可能的传播路径。 |
+| L2 · 审核证据 | 逐段核对传播方向、等待时间和其他可能原因，把审核意见交回 L1。 |
+| Meta · 安排补查 | 比较已审核的路径，找出仍未解释的症状，安排补查或结束调查。 |
+| Synthesis · 综合诊断 | 结合历次调查和审核结果选择根因与路径。程序重新执行所引用的查询，核对证据后再输出答案。 |
 
-所有角色的查询都通过只读取证工具访问同一份遥测数据；证据引用可复查，模型不得凭空生成调用关系或证据编号。
+[工作流程](hrca/workflow.py) · [五个角色](hrca/agents/) · [数据查询](hrca/tools/) · [运行时提示词](hrca/prompts/) · [参数设置](hrca/settings.py)
 
-### 目录结构
+### 运行第一个案例
 
-```text
-.
-├── agents/          # Seed / L1 / L2 / Meta / Synthesis 及运行循环、上下文传输
-├── tools/           # 遥测查询工具（trace graph、指标特征、证据记录与校验）
-├── prompts/         # 各角色运行时提示词与故障类型说明
-├── clients/         # OpenAI 兼容模型客户端（重试、缓存、调用审计）
-├── contracts/       # Agent 输出的 Pydantic 契约
-├── data/            # 案例清单与 Parquet 遥测读取（DuckDB）
-├── evaluation/      # SQL 证据回放
-├── scripts/         # 参考评测指标
-├── shared/          # 时间网格工具
-├── storage/         # 结果序列化
-├── configs/         # 运行时参数（超时、行数上限、并发）
-├── docs/            # 架构图
-├── result/          # 运行输出（内容不入库，仅保留空目录）
-├── run.py           # 批次入口：新建、续跑、重跑
-├── evaluate.py      # 离线评测入口
-├── workflow.py      # 单案例的阶段编排
-├── settings.py      # 数据集路径、预算与开关
-├── llm_config.py    # 主备模型配置（密钥走环境变量）
-└── tests/           # 离线单元测试
-```
-
-### 环境要求
-
-- Python 3.11+
-- 可访问的 OpenAI 兼容 Chat Completions 接口
+使用 Python 3.11 或更高版本，在仓库根目录执行：
 
 ```bash
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 ```
 
-### 配置
+默认模型为 MiniMax-M3。在仓库根目录的 `.env` 文件中填写一行 `RCA_MINIMAX_API_KEY=你的密钥`，或设置同名环境变量。只需一个密钥。模型会收到查询结果中的数据样本，运行前请确认这些数据可以发送给模型服务。
 
-1. **密钥**：复制 `.env.example` 为 `.env` 并填写。`llm_config.PROVIDERS` 中每个 provider 都需要对应密钥，否则启动时直接报配置错误；如果只使用一个接口，请把 `PROVIDERS` 精简为一项。
-
-   | 环境变量 | 说明 |
-   | --- | --- |
-   | `RCA_MINIMAX_API_KEY` | 主接口 |
-   | `RCA_MINIMAX_API_KEY_alpha` | 备用接口 1 |
-   | `RCA_MINIMAX_API_KEY_ye` | 备用接口 2 |
-
-2. **模型**：在 `llm_config.py` 中修改 `model`、`base_url`、超时与重试策略；顺序即调用优先级，备用接口只接管失败的这一次调用。
-
-3. **数据集与预算**：在 `settings.py` 中设置 `DATASET` 数据集根目录，以及案例并发、跳数、调用预算等；`RESULTS` 固定为项目下的 `result/`。
-
-4. **运行时参数**：`configs/runtime.yaml` 控制 SQL 查询超时、返回行数与 DuckDB 资源上限。
-
-### 数据准备
-
-数据集不随仓库分发。目录约定如下：
+请自行准备 OpenRCA v2 数据集。程序直接读取 `cases/` 下的案例目录，不需要标签或 `manifest.jsonl`。每个案例包含以下 10 个 Parquet 数据文件，分别存放正常和异常时段的观测记录：
 
 ```text
-<DATASET>/
-├── manifest.jsonl           # 每行一个案例：name、system 及标签字段
+OpenRCA_v2_dataset/
 └── cases/
-    └── <case_name>/         # 每个案例 10 张 Parquet 表
+    └── case_001/
         ├── normal_traces.parquet
         ├── abnormal_traces.parquet
-        ├── normal_metrics.parquet
-        ├── abnormal_metrics.parquet
         ├── normal_logs.parquet
         ├── abnormal_logs.parquet
-        ├── normal_metrics_histogram.parquet
-        ├── abnormal_metrics_histogram.parquet
+        ├── normal_metrics.parquet
+        ├── abnormal_metrics.parquet
         ├── normal_metrics_sum.parquet
-        └── abnormal_metrics_sum.parquet
+        ├── abnormal_metrics_sum.parquet
+        ├── normal_metrics_histogram.parquet
+        └── abnormal_metrics_histogram.parquet
 ```
 
-### 运行
+默认情况下，`OpenRCA_v2_dataset` 与 `HRCA` 两个目录并列。建议先运行按目录名排序的第一个案例：
 
 ```bash
-python run.py                                  # 新建批次，运行 settings.py 选定的案例
-python run.py --run-dir <批次目录> --resume     # 续跑失败及未派发案例
-python run.py --run-dir <批次目录> --case <案例>  # 重跑指定案例（可重复）
-python run.py --run-dir <批次目录> --rerun-status failed
+python run.py --limit 1
 ```
 
-每个批次的输出位于 `result/<时间戳>_<模型名>/`：
-
-```text
-result/<run>/
-├── run_metadata.json      # 数据集、计划案例、模型配置
-├── effective_config.json  # 本次运行的完整配置快照
-├── summary.json           # 批次与案例状态汇总
-├── run.log                # 运行日志
-├── prompt_snapshot/       # 当次使用的提示词快照
-└── <case>/
-    ├── run_manifest.json
-    ├── process.json
-    ├── agent_answer.json  # 正式答案：根因与传播链
-    └── stages/            # L1/L2/Meta/Synthesis 的分阶段产物
-```
-
-### 评测
+数据集在其他位置时，`--dataset-root` 指向包含 `cases/` 的目录。将 `case_001` 换成实际目录名；可重复使用 `--case` 选择多个案例。
 
 ```bash
-python evaluate.py result/<run> [--dataset-root <DATASET>]
+python run.py --dataset-root ../OpenRCA_v2_dataset --case case_001
 ```
 
-评测不调用模型、不改动诊断产物，仅回放可执行 SQL 证据并计算指标，输出 `评测结果_<时间戳>_脚本生成.md`。
+直接执行 `python run.py` 默认会运行全部案例。每例最多调用模型 260 次、查询工具 500 次，模型服务可能收费。预算与并发数在 [settings.py](hrca/settings.py) 中设置。
 
-### 测试
+### 查看结果
 
-```bash
-python -m unittest discover -s tests -v
-```
+终端会打印本次运行的目录。先看 `result/<批次>/summary.json` 中每个案例的 `status` 和 `has_answer`。若状态为 `partial`，说明部分调查或审核未完成；若为 `technical_failure`，请查看失败原因。
 
-测试全部离线运行，不访问网络、不写入 `result/`。
+当 `has_answer` 为 `true` 时，打开 `result/<批次>/<案例>/agent_answer.json`：
 
----
+- `root_causes` 列出根因服务和故障类型。
+- `propagation` 用 `from` 和 `to` 表示影响从哪个服务传到哪个服务。空列表表示未确认传播关系。
+- 每项的 `evidence` 包含证据类型和可在同一案例上重新执行的结构化查询语言（SQL）语句。
 
 ## English
 
-### Overview
+### How HRCA checks propagation
 
-This repository is a **minimal open-source implementation** of hierarchical causal root-cause analysis. Given an incident, the framework runs a diagnostic process over shared telemetry (metrics, traces, logs) and finally reports the root-cause service, fault type, and fault-propagation path.
-
-Five roles progressively converge on a hypothesis:
+In the figure, Checkout (C) calls Payment (P). A slower payment operation can make Checkout wait longer. The call goes **C → P**, but the impact may travel **P → C**. HRCA checks Checkout’s own processing time, its other calls and changes in workload before accepting that explanation.
 
 | Role | Responsibility |
 | --- | --- |
-| **Seed Agent** | Interprets observed symptoms and proposes candidate origins (e.g. timeouts → payment service). |
-| **L1 Agent** | One agent per candidate; extends candidate propagation chains along observed call relations, keeping only evidence-backed edges. |
-| **L2 Agent** | Reviews each chain revision edge by edge: call direction, waiting time, competing explanations, and fault type; recommends support or rollback. |
-| **Meta Agent** | Consolidates reviewed versions, locates still-unexplained symptoms, and decides follow-up investigations or closure. |
-| **Synthesis Agent** | Synthesizes the final answer from reviewed chains, preserving supported path prefixes. |
+| Seed | Compares both time windows and proposes candidate services for symptoms such as timeouts or stalled jobs. |
+| L1 | Investigates possible propagation paths from each candidate along observed service calls. |
+| L2 | Reviews the direction and timing of each hop, checks competing explanations and returns feedback to L1. |
+| Meta | Compares reviewed paths, identifies unexplained symptoms and requests follow-up work or closes the investigation. |
+| Synthesis | Selects roots and paths from the investigation history. HRCA replays the cited queries before exporting the diagnosis. |
 
-All roles query the same telemetry through read-only evidence tools. Evidence references are replayable; models may not invent call relations or evidence identifiers.
+[Workflow](hrca/workflow.py) · [Agents](hrca/agents/) · [Telemetry tools](hrca/tools/) · [Runtime prompts](hrca/prompts/) · [Settings](hrca/settings.py)
 
-### Repository layout
+### Run one case
 
-```text
-.
-├── agents/          # Seed / L1 / L2 / Meta / Synthesis, runtime loop, context transport
-├── tools/           # Telemetry tools (trace graph, metric features, evidence recording/validation)
-├── prompts/         # Runtime prompts per role and fault-kind guidance
-├── clients/         # OpenAI-compatible client (retry, cache, call audit)
-├── contracts/       # Pydantic output contracts
-├── data/            # Case manifest and Parquet telemetry access (DuckDB)
-├── evaluation/      # SQL evidence replay
-├── scripts/         # Reference evaluation metrics
-├── shared/          # Time-grid utilities
-├── storage/         # Result serialization
-├── configs/         # Runtime parameters (timeouts, row limits, concurrency)
-├── docs/            # Architecture figure
-├── result/          # Run outputs (ignored by git, empty folder kept)
-├── run.py           # Batch entry point: new run, resume, rerun
-├── evaluate.py      # Offline evaluation entry point
-├── workflow.py      # Per-case stage orchestration
-├── settings.py      # Dataset path, budgets, feature switches
-├── llm_config.py    # Primary/fallback model configuration (keys via env vars)
-└── tests/           # Offline unit tests
-```
-
-### Requirements
-
-- Python 3.11+
-- A reachable OpenAI-compatible Chat Completions endpoint
+Use Python 3.11 or later. From the repository root, install the dependencies:
 
 ```bash
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 ```
 
-### Configuration
+The default model is MiniMax-M3. Put `RCA_MINIMAX_API_KEY=your-key` in a `.env` file in the repository root, or set the environment variable of the same name. Only one key is required. Query samples are sent to the model provider; use data you can share with it.
 
-1. **Keys** — copy `.env.example` to `.env` and fill it in. Every provider in `llm_config.PROVIDERS` must have a key, otherwise startup fails fast; if you use a single endpoint, trim `PROVIDERS` to one entry.
+Supply the OpenRCA v2 dataset separately. By default, place `OpenRCA_v2_dataset/` next to the `HRCA/` repository. HRCA reads case directories directly, without labels or a manifest. Each `cases/<case>/` directory needs ten Parquet files: one `normal_` and one `abnormal_` file for each of `traces`, `logs`, `metrics`, `metrics_sum` and `metrics_histogram`. For example, the two trace files are `normal_traces.parquet` and `abnormal_traces.parquet`.
 
-   | Variable | Purpose |
-   | --- | --- |
-   | `RCA_MINIMAX_API_KEY` | Primary endpoint |
-   | `RCA_MINIMAX_API_KEY_alpha` | Fallback endpoint 1 |
-   | `RCA_MINIMAX_API_KEY_ye` | Fallback endpoint 2 |
-
-2. **Models** — edit `model`, `base_url`, timeouts, and retry policy in `llm_config.py`. Order defines priority; a fallback takes over only the failed call.
-
-3. **Dataset and budgets** — set `DATASET` (dataset root), case concurrency, hop limits, and call budgets in `settings.py`. `RESULTS` is fixed to the project-local `result/`.
-
-4. **Runtime parameters** — `configs/runtime.yaml` controls SQL timeouts, row limits, and DuckDB resource caps.
-
-### Dataset
-
-The dataset is not distributed with this repository. Expected layout:
-
-```text
-<DATASET>/
-├── manifest.jsonl           # One case per line: name, system, label fields
-└── cases/
-    └── <case_name>/         # Ten Parquet tables per case
-        ├── normal_traces.parquet
-        ├── abnormal_traces.parquet
-        ├── normal_metrics.parquet
-        ├── abnormal_metrics.parquet
-        ├── normal_logs.parquet
-        ├── abnormal_logs.parquet
-        ├── normal_metrics_histogram.parquet
-        ├── abnormal_metrics_histogram.parquet
-        ├── normal_metrics_sum.parquet
-        └── abnormal_metrics_sum.parquet
-```
-
-### Usage
+Start with the first case in directory-name order:
 
 ```bash
-python run.py                                  # New batch over the cases selected in settings.py
-python run.py --run-dir <run> --resume         # Resume failed and not-started cases
-python run.py --run-dir <run> --case <case>    # Rerun specific cases (repeatable)
-python run.py --run-dir <run> --rerun-status failed
+python run.py --limit 1
 ```
 
-Outputs are written to `result/<timestamp>_<model>/`:
-
-```text
-result/<run>/
-├── run_metadata.json      # Dataset, planned cases, model configuration
-├── effective_config.json  # Full configuration snapshot
-├── summary.json           # Batch and per-case status
-├── run.log                # Run log
-├── prompt_snapshot/       # Prompts used by this run
-└── <case>/
-    ├── run_manifest.json
-    ├── process.json
-    ├── agent_answer.json  # Final answer: root cause and propagation chain
-    └── stages/            # Per-stage artifacts of L1/L2/Meta/Synthesis
-```
-
-### Evaluation
+To select a specific case, point `--dataset-root` at the directory containing `cases/` and replace `case_001` with a real directory name. Repeat `--case` to select more cases.
 
 ```bash
-python evaluate.py result/<run> [--dataset-root <DATASET>]
+python run.py --dataset-root ../OpenRCA_v2_dataset --case case_001
 ```
 
-Evaluation makes no model calls and does not modify diagnosis artifacts; it replays executable SQL evidence, computes metrics, and writes `评测结果_<timestamp>_脚本生成.md`.
+By default, `python run.py` runs **all cases**. Each case allows up to 260 model calls and 500 tool calls. Model usage may incur charges. Set budgets and concurrency in [settings.py](hrca/settings.py).
 
-### Tests
+### Read the results
 
-```bash
-python -m unittest discover -s tests -v
-```
+The command prints the run directory. Check each case’s `status` and `has_answer` in `result/<run>/summary.json`. A `partial` result means some investigation or review steps did not finish. For `technical_failure`, check the recorded error or completion reason.
 
-All tests run offline: no network access and no writes into `result/`.
+When `has_answer` is `true`, open `result/<run>/<case>/agent_answer.json`:
+
+- `root_causes` lists services and fault types.
+- `propagation` lists directed impact edges as `from` and `to`. An empty list means no propagation edge was established.
+- Each item includes `evidence` with the observation type and a Structured Query Language (SQL) statement that can be replayed on the same case.

@@ -1,34 +1,24 @@
-# ===== 密钥与本地环境（绝不提交）=====
 .env
 .env.*
-!.env.example
-*.key
 *.pem
-
-# ===== 运行结果（体积过大，不入库；保留空目录占位）=====
-result/*
-!result/.gitkeep
-.runtime/
-
-# ===== Python 缓存与构建产物 =====
+*.key
+/result/*
+!/result/.gitkeep
+/OpenRCA_v2_dataset/
 __pycache__/
 *.py[cod]
 *.so
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
+.venv/
+venv/
 *.egg-info/
 build/
 dist/
-.venv/
-venv/
-
-# ===== 编辑器与系统文件 =====
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
-
-# ===== 日志与临时文件 =====
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 *.log
 *.tmp
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

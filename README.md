@@ -49,7 +49,7 @@ python -m pip install -r hrca_graph/requirements.txt
 python -m hrca_graph --primary-only --limit 1
 ```
 
-不指定 `--limit` 或 `--case` 时会运行全部案例。可用 `--dataset-root` 指定包含 `cases/` 的目录，重复使用 `--case` 选择多个案例。**去掉 `--primary-only` 会启用 v007 的三个接口配置**，需要三个密钥；第一个备用接口是第三方服务 `pool1.alphaai.cyou`。启用前请核对[接口地址和数据发送范围](configs/llm_config.py)。
+不指定 `--limit` 或 `--case` 时会运行全部案例。可用 `--dataset-root` 指定包含 `cases/` 的目录，重复使用 `--case` 选择多个案例。只配置主接口密钥时，原有的单密钥命令也能运行。**三个密钥都已配置且未加 `--primary-only` 时，程序按 v007 顺序切换接口**。第一个备用接口是第三方服务 `pool1.alphaai.cyou`。请先核对[接口地址](configs/llm_config.py)，确认数据允许发送到这些服务。只配置了部分备用接口时，程序会在发出请求前提示补齐配置。
 
 ### 提示词与实验设置
 
@@ -106,7 +106,7 @@ python -m pip install -r hrca_graph/requirements.txt
 python -m hrca_graph --primary-only --limit 1 --prompt-language en
 ```
 
-Use `--dataset-root` for a different parent of `cases/`, or repeat `--case` to select cases by directory name. Without a selector, the runner processes every case. **Omitting `--primary-only` enables all three v007 provider configurations** and requires three keys. Review the [routing configuration](configs/llm_config.py) first: the first fallback sends requests to a third party, `pool1.alphaai.cyou`.
+Use `--dataset-root` for a different parent of `cases/`, or repeat `--case` to select cases by directory name. Without a selector, the runner processes every case. A single primary key also works without a flag. **With all three keys configured, the runner uses v007 provider failover unless you pass `--primary-only`.** Incomplete fallback configurations stop before inference. Review the [routing configuration](configs/llm_config.py) first: the first fallback sends requests to a third party, `pool1.alphaai.cyou`.
 
 ### Execution and reproducibility
 

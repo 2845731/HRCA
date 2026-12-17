@@ -1,5 +1,6 @@
 """本项目的主备模型配置。公开参数放这里，密钥放本项目 .env 或专用环境变量。"""
 
+from dataclasses import replace
 import os
 from urllib.parse import urlsplit, urlunsplit
 
@@ -67,7 +68,7 @@ def enabled_providers(config):
     return PROVIDERS[:1] if getattr(config, "primary_only", False) else PROVIDERS
 
 
-def load_credentials(config=None):
+def _read_credentials(config):
     """只读本项目专用变量与 .env；不读取旧实验的密钥，不执行测试脚本。"""
     from clients.errors import LLMConfigurationError
 
@@ -89,17 +90,36 @@ def load_credentials(config=None):
                 "请为不同中转站/账号配置不同的 provider 名称，尚未调用接口。"
             )
         seen_env[prov] = env_name
-    secrets = {
+    return {
         row["provider"]: (local.get(row["api_key_env"]) or os.environ.get(row["api_key_env"]) or "").strip()
         for row in enabled_providers(config)
     }
+
+
+def _validate_credentials(config, secrets):
+    from clients.errors import LLMConfigurationError
+
     missing = [row["api_key_env"] for row in enabled_providers(config) if not secrets[row["provider"]]]
     if missing:
         raise LLMConfigurationError(
             "已启用的接口必须都有密钥；请在本项目 .env 或环境变量中配置 " + "、".join(missing)
             + "；尚未调用接口。"
         )
+
+
+def load_credentials(config=None):
+    secrets = _read_credentials(config)
+    _validate_credentials(config, secrets)
     return secrets
+
+
+def resolve_routing(config):
+    """Keep single-key invocations usable without silently skipping a configured fallback."""
+    secrets = _read_credentials(config)
+    if not config.primary_only and not any(secrets[row["provider"]] for row in PROVIDERS[1:]):
+        config = replace(config, primary_only=True)
+    _validate_credentials(config, secrets)
+    return config
 
 
 def public_config_summary(config=None):

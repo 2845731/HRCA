@@ -1011,19 +1011,17 @@ class Session:
         )
         return call_no, use_tools, control, final_only, allowed_actions, offered
 
-    def dispatch_reads(self, tool_calls, offered, *, multi_turn, validated=None):
+    def dispatch_reads(self, calls, offered, *, multi_turn):
         """Apply reads in wire order: evidence, repeats and budgets are session state.
 
-        The graph supplies schema-validated arguments indexed by tool call ID.
-        Only the native compatibility path accepts legacy model syntax.
+        The graph passes validated dictionaries. The native adapter passes
+        argument strings for lazy parsing after the per-call budget check.
         """
         any_progressed = False
         first_error = None
         budget_hit = False
         raise_budget = False
-        for tc in tool_calls:
-            tc_id = tc["id"]
-            fn_name = tc["function"]["name"]
+        for tc_id, fn_name, args in calls:
             if fn_name not in self.allowed_tools:
                 if multi_turn:
                     self._mt_messages.append({
@@ -1045,10 +1043,10 @@ class Session:
                     })
                 continue
             try:
-                if validated is not None:
-                    parsed_args = validated[tc_id]
+                if isinstance(args, dict):
+                    parsed_args = args
                 else:
-                    raw_args = tc["function"].get("arguments") or "{}"
+                    raw_args = args or "{}"
                     parsed_args = parse_model_json(raw_args) if raw_args.strip() else {}
                     require(isinstance(parsed_args, dict), "工具参数必须是 JSON 对象")
                     json.dumps(parsed_args, allow_nan=False)
@@ -1229,7 +1227,9 @@ class Session:
                     self.reject(err, action="tool")
                     continue
 
-                self.dispatch_reads(tool_calls, offered, multi_turn=multi_turn)
+                reads = ((tc["id"], tc["function"]["name"], tc["function"].get("arguments"))
+                         for tc in tool_calls)
+                self.dispatch_reads(reads, offered, multi_turn=multi_turn)
                 continue
 
             # Plain text response path (synthesis, native_tool_calls=False, or text fallback).

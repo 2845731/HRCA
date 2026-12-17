@@ -117,12 +117,8 @@ def read_tools(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     # Identical queries share a cache and a repeat counter. Defer mixed
     # control calls until the agent has seen the new evidence.
     session = runtime.context.session
-    calls = state["calls"]
-    session.dispatch_reads(
-        [{"id": c["id"], "function": {"name": c["name"]}} for c in calls],
-        state["offered"], multi_turn=session.rt.cfg.multi_turn_messages,
-        validated={c["id"]: c["args"] for c in calls},
-    )
+    reads = ((c["id"], c["name"], c["args"]) for c in state["calls"])
+    session.dispatch_reads(reads, state["offered"], multi_turn=session.rt.cfg.multi_turn_messages)
     return {"calls": []}
 
 

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from clients.errors import LLMConfigurationError
-from configs.llm_config import load_credentials
+from configs.llm_config import resolve_routing
 from configs.settings import CONFIG, DATASET
 from runtime.batch import run_batch, run_existing_batch
 from runtime.filesystem import filesystem_path
@@ -16,7 +16,7 @@ def parse_args(engine, argv=None):
     parser = argparse.ArgumentParser(description=f"HRCA · v007 · {engine}")
     parser.add_argument("--dataset-root", type=Path, default=DATASET, help="Dataset directory containing cases/")
     parser.add_argument("--prompt-language", choices=("zh", "en"), default=CONFIG.prompt_language)
-    parser.add_argument("--primary-only", action="store_true", help="Use only the first configured provider")
+    parser.add_argument("--primary-only", action="store_true", default=CONFIG.primary_only, help="Use only the first configured provider")
     parser.add_argument("--run-dir", type=Path, help="Existing run to resume or update")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--case", action="append", help="Case name (repeatable), or original handle for reruns")
@@ -43,7 +43,9 @@ def main(engine="native", argv=None):
         from hrca_graph.graph import case_graph
         case_graph()  # Resolve dependencies and validate routing before starting workers.
     try:
-        load_credentials(config)
+        config = resolve_routing(config)
+        if config.primary_only and not args.primary_only:
+            print("Only the primary key is configured. Running with --primary-only.")
         if args.run_dir:
             directory = run_existing_batch(
                 config, dataset_root=args.dataset_root, run_dir=args.run_dir,

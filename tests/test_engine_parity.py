@@ -5,15 +5,18 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from agents.loop import Runtime, Session, StageFailure
 from agents.tool_schemas import telemetry_tool_schema
 from agents.prompts import ROLES, fault_kind_summary, prompt
 from configs.settings import CONFIG
 from hrca_graph.graph import run_case as graph_case
 from hrca_graph.protocol import checked_calls
+from hrca_graph.turns import run_turn
 from tools.telemetry import TABLES
 from workflow import run_case as native_case
 
@@ -150,6 +153,26 @@ class EngineParity(unittest.TestCase):
                 system, user = prompt(role, language)
                 self.assertNotIn("{{fault_kind", system)
                 self.assertIn("{{context}}", user)
+
+    def test_graph_never_executes_calls_from_text(self):
+        model = Mock()
+        model.call_turn.return_value = {
+            "content": json.dumps({"action": "tool", "tool": "query_graph",
+                                   "args": {"component": "rate"}, "reason": "inspect"}),
+            "tool_calls": [],
+        }
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp) / "incident"
+            write_fixture(case)
+            cfg = replace(CONFIG, engine="langgraph", max_json_retries=0)
+            runtime = Runtime(case, Path(tmp) / "out", model, cfg, "case_0001")
+            try:
+                with self.assertRaisesRegex(StageFailure, "native tool call"):
+                    run_turn(Session(runtime, "seed", "seed"), {}, ["propose_seeds"])
+                model.call_turn.assert_called_once()
+                self.assertEqual(runtime.budget.snapshot()["tool_calls"], 0)
+            finally:
+                runtime.tele.close()
 
     def test_graph_rejects_untrusted_calls(self):
         tools = [{"function": {"name": "read", "parameters": {"type": "object"}}}]

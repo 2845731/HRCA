@@ -1,0 +1,5 @@
+query_timeout_seconds: 60
+query_max_rows: 1000
+query_max_characters: 200000
+duckdb_memory_limit: 1GB
+duckdb_threads: 2

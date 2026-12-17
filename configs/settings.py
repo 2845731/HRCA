@@ -70,9 +70,9 @@ class Settings:
     l1_chain_soft_model_calls: int | None = 44
 
     # 每个案例所有阶段共用的工具调用总上限；预留额度也包含在此上限内。
-    max_tool_calls: int = 500
+    max_tool_calls: int = 400
     # 每个案例所有阶段共用的模型调用总上限；预留额度也包含在此上限内。
-    max_model_calls: int = 260
+    max_model_calls: int = 200
     # 从模型总预算中预留给 Meta 和 Synthesis 的额度，包含下方综合预留，不是额外次数。
     meta_reserve: int = 40
     # Meta 的 select 结果首次校验失败后，最多额外纠错多少次；受剩余模型预算限制。

@@ -1,203 +1,188 @@
-# HierarchicalRCA
+<h1 align="center">HierarchicalRCA</h1>
 
-**A Multi-Agent Framework for Joint Root-Cause Diagnosis and Fault Propagation Reconstruction**
+<p align="center">
+  <strong>A Multi-Agent Framework for Joint Root-Cause Diagnosis and Fault Propagation Reconstruction</strong>
+</p>
 
-[中文](#中文) · [快速开始](#快速开始) · [English](#english) · [Results](#results-from-the-paper) · [Quickstart](#quickstart) · [Python](workflow.py) · [LangGraph](hrca_graph/graph.py) · [Prompts](prompts/)
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md"><strong>简体中文</strong></a>
+  <br>
+  <a href="#method">Method</a> ·
+  <a href="#case-study">Case study</a> ·
+  <a href="#results">Results</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#inspect-a-run">Inspect a run</a>
+</p>
 
-**故障从哪里开始，又是怎样一路传到前端的？** HierarchicalRCA 通过五类智能体协作，联合分析指标、调用链和日志，找出发生故障的服务、判定故障类型，并重建从根因到各个症状的传播路径。每个根因、每一跳都有可复查的证据。
+**HierarchicalRCA** uses metrics, traces, and logs to answer two questions about a microservice incident: **What failed, and how did the fault spread?** Five agent roles identify the faulty services and fault types, reconstruct a directed graph of the impact, and attach replayable queries to each root cause and each hop.
 
-**Where did the fault start, and how did it reach each affected service?** Five agent roles work together to identify faulty services and fault types, trace the impact across microservices, and link every finding to a replayable query.
+A slow `payment` service can cause both a frontend timeout and a stalled background job. The agents trace the delay along two paths: through `checkout` to `frontend`, and directly to `worker`.
 
-[![HierarchicalRCA architecture: Seed proposes origins, L1 explores branches, L2 reviews each hop, Meta directs follow-ups, and Synthesis reconstructs the propagation graph.](assets/architecture.png)](assets/architecture.png)
+[![Five agent roles investigate the payment incident. L1 tracks parallel branches, L2 checks each hop, Meta follows up on the stalled job, and Synthesis joins both paths.](assets/architecture.png)](assets/architecture.png)
 
-## 中文
+*Figure 2. The payment incident, from two symptoms to one diagnosis. Arrows in the final graph follow the impact of the fault.*
 
-### 一次酒店搜索，1,659.8 毫秒花在了哪里？
+**Study highlights.** We evaluated HierarchicalRCA on **455 OpenRCA 2.0 incidents**. Across four language models, it outperformed Deep Research and adapted Claude Code on root-cause exact match and both measures of joint diagnosis. [See the results](#results) or [try both implementations without an API key](#quickstart).
 
-在论文图 6 的 Hotel Reservation 案例中，`/hotels` 的响应时间从 7.24 毫秒升至 1,723.9 毫秒，错误率仍为零。调查从三个候选服务开始：`geo`、`search` 和 `otel-collector`。
+## Method
 
-智能体对照了 **65 对调用方和服务端的请求记录**。`search` 的平均等待时间为 **1,659.8 毫秒**，而 `geo` 的平均处理时间仅为 **0.155 毫秒**。
+### Five roles, one investigation history
 
-调用链和日志中的时间戳揭示了关键线索：从 `search` 发出调用到 `geo` 开始处理，时间差的中位数从 0.18 毫秒升至 1,638.7 毫秒。大部分新增延迟发生在 `geo` 开始处理请求之前。
+Each candidate origin gets its own investigation. Agents working on a path can focus on a single request, while the agents responsible for the whole incident can compare competing explanations across paths.
 
-HierarchicalRCA 将根因定位为 **`geo` 的网络延迟**。综合诊断智能体把两个调查分支各自找到的一跳连接起来，还原了延迟传回前端的完整路径：
+| Paper | Agent and source | What the agent does | Prompt |
+| :--- | :--- | :--- | :--- |
+| §3.2 | [Seed](agents/seed.py) | Compares normal and incident windows, records symptoms, and proposes candidate origins. | [Seed](prompts/seed_runtime_EN.md) |
+| §3.3 | [L1 · Explore](agents/l1.py) | Investigates one candidate in parallel with the others. Saves each path revision and [tracks branches](agents/l1_frontier.py) still to explore. | [L1](prompts/l1_runtime_EN.md) |
+| §3.4 | [L2 · Review](agents/l2.py) | Independently checks the proposed root, fault type, and direction of each hop in one revision. Records a separate assessment. | [L2](prompts/l2_runtime_EN.md) |
+| §3.5 | [Meta · Coordinate](agents/meta.py) | Compares the reviewed paths with all symptoms and assigns specific follow-up questions to L1 or Seed. | [Meta](prompts/meta_runtime_EN.md) |
+| §3.6 | [Synthesis](agents/synthesis.py) | Selects root causes and combines supported hops from the full history, including earlier and unfinished paths. Can ask Meta to revisit a decision. | [Synthesis](prompts/synthesis_runtime_EN.md) |
 
-```text
-请求调用    frontend ──→ search ──→ geo
-故障传播    frontend ←── search ←── geo
-```
+### How do we tell which way a fault traveled?
 
-### 五类智能体如何重建传播图
+`checkout` calls `payment`. If `checkout` sends a surge of requests that overloads `payment`, the impact follows the call. If `payment` slows down and makes `checkout` wait, the impact runs the other way. L2 compares matched caller and server timings, checks the caller’s own processing time, and examines competing explanations such as workload changes.
 
-[架构图](assets/architecture.png)展示了另一个例子：支付服务变慢，前端请求超时，后台任务也停滞了。两个症状是否来自同一个故障？中间经过了哪些服务？
+[![L1 extends payment to checkout by adding frontend. L2 reviews the longer path and supports the first hop while leaving the second open.](assets/path-review.png)](assets/path-review.png)
 
-| 智能体 | 调查过程 |
-| --- | --- |
-| [Seed · 发现候选根因](agents/seed.py) | 对比正常与异常时段的指标、调用链和日志，将服务自身的处理耗时与等待下游的时间分开，提出候选根因并记录待解释的症状。 |
-| [L1 · 追踪传播路径](agents/l1.py) | 并行调查不同候选。沿真实调用关系找到 `payment → checkout → frontend` 时，把通往 `worker` 的线索列为[待查分支](agents/l1_frontier.py)。 |
-| [L2 · 独立审核](agents/l2.py) | 针对具体路径版本独立查证，分别判断根因服务、故障类型和每一跳的影响方向。例如，核对 `checkout` 增加的等待时间是否落在 `payment` 处理请求的时段内。 |
-| [Meta · 统筹补查](agents/meta.py) | 将已审核路径与全案症状逐一对照。前端超时得到解释后，继续安排调查：后台任务是否也在等待支付服务？ |
-| [Synthesis · 综合诊断](agents/synthesis.py) | 从历次调查和审核记录中选取有证据支持的路径，合并两条分支，完整保留 `checkout` 这个中间服务。 |
+*Figure 3. A review belongs to one path revision. Extending the path starts a fresh review and keeps the previous revision and its evidence available.*
 
-最终，**同一个根因解释了两条传播路径**：`payment → checkout → frontend` 和 `payment → worker`。导出前，[证据校验程序](contracts/output_contract.py)会重放各项结论引用的查询语句（SQL），检查能否取回对应的数据。读者可以从每条传播边回到支持它的指标或调用记录。
+### How do we keep a second branch in view?
 
-### 论文实验结果
+Once `payment → checkout → frontend` explains the timeout, the stalled job still needs an explanation. Meta asks L1 to check whether `worker` was also waiting on `payment`. L1 can explore that branch separately and keep the first path intact.
 
-我们在 **OpenRCA 2.0** 的 Train Ticket、OTel Demo 和 Hotel Reservation 三个系统上评估了 **455 个故障案例**，其中 **437 个案例**带有跨服务传播标注。
+[![Meta can pursue an open branch, investigate an unexplained symptom, compare fault types, or ask Seed for another origin.](assets/meta-follow-up.png)](assets/meta-follow-up.png)
 
-为了衡量系统能否在**同一个案例**中既找准根因、又还原传播路径，我们提出了 **Root-Gated Node F1 和 Root-Gated Edge F1**。F1 同时衡量预测的准确性和完整性。我们逐例核对根因服务及其对应的故障类型：全部正确时，保留该案例的节点或有向边 F1；否则计零。最后对 437 个传播案例求平均。
+*Figure 4. Meta chooses a follow-up based on the outstanding question, then checks the updated history against the symptoms.*
 
-在论文表 4 测试的四种语言模型上，HierarchicalRCA 的根因完全匹配率和两项联合评分均领先 Deep Research 与适配版 Claude Code。以 **DeepSeek 4.1 Flash** 为例：
+**Assembling the graph.** [Synthesis](agents/synthesis.py) records which revision supplied each edge. If it selects `checkout → frontend` from `payment → checkout → frontend`, it also retains `payment → checkout`. This rule preserves intermediate services when branches merge. Before export, the [evidence checker](contracts/output_contract.py) reruns the cited SQL queries. Each root and edge must have a query that returns data, and each edge must cite a metric or a trace.
 
-| 方法 | 根因完全匹配率 | Root-Gated Node F1 | Root-Gated Edge F1 |
-| --- | ---: | ---: | ---: |
-| Deep Research | 26.59% | 23.64% | 21.14% |
-| Claude Code（适配版） | 29.23% | 26.46% | 26.11% |
-| **HierarchicalRCA** | **47.91%** | **41.78%** | **37.73%** |
-
-我们还使用 GLM-5.3-Flash 分别检验了两项设计的作用（论文表 6）：
-
-- **保留并补查分支**：在 347 个传播分叉点中，系统能找全所有下游传播边的分叉点从 23 个增至 **99 个**，达到原来的 **4.3 倍**。
-- **独立审核传播方向**：加入 L2 审核后，传播方向错误率从 8.37% 降至 **4.25%**。
-
-### 快速开始
-
-在仓库根目录使用 Python 3.11 或更高版本运行以下命令。
-
-**无需密钥，先运行对照案例。** [内置案例](tests/test_engine_parity.py)用固定的模型回复驱动两个版本，实际读取遥测数据、审核传播路径、返回 Meta 复查并重放证据查询。
-
-```bash
-python -m pip install -r hrca_graph/requirements.txt
-python -m unittest discover -s tests -v
-```
-
-**分析 OpenRCA 2.0 案例。** 将[数据集](https://huggingface.co/datasets/anon-ops/ops-lite)放在 `../OpenRCA_v2_dataset/`，使程序从其中的 `cases/` 目录读取案例。参照 [.env.example](.env.example) 在仓库根目录创建私有的 `.env`，填写 `RCA_MINIMAX_API_KEY`，也可以设置同名环境变量。
-
-两个版本共用[五类智能体](agents/)、[数据查询工具](tools/)和[证据校验规则](contracts/)。任选一种执行方式：
-
-```bash
-# 原生 Python：从 workflow.py 跟踪一次案例的完整调度
-python -m pip install -r requirements.txt
-python run.py --primary-only --limit 1
-
-# LangGraph：用案例图组织调查与补查，用对话图处理模型和工具调用
-python -m pip install -r hrca_graph/requirements.txt
-python -m hrca_graph --primary-only --limit 1
-```
-
-以上命令只将第一个案例的遥测样本发送给 MiniMax 主接口，调用可能产生费用。两个入口默认使用中文提示词；加 `--prompt-language en` 切换到英文。在 LangGraph 版中，[案例图](hrca_graph/graph.py)安排各阶段的调查和补查，[对话图](hrca_graph/turns.py)接收模型发出的结构化工具调用，[校验参数](hrca_graph/protocol.py)后执行查询，按调用编号返回证据。
-
-**查看诊断结果。** 打开 `result/<批次>/summary.json` 选择案例。在对应案例目录中，`agent_answer.json` 将根因和传播边与查询语句放在一起，`prediction.json` 给出服务节点、传播边和所选调查链。打开 `stages/` 可以查看每次路径修订、L2 审核和 Meta 补查。
-
-<details>
-<summary>数据目录、提示词、批次续跑与离线评测</summary>
-
-- **数据**：每个 `cases/<案例名>/` 包含十份 Parquet 文件。将 `normal_` 和 `abnormal_` 分别与 `metrics`、`metrics_sum`、`metrics_histogram`、`traces`、`logs` 组合，例如 `abnormal_traces.parquet`。用 `--dataset-root` 指向包含 `cases/` 的目录。重复使用 `--case` 可指定多个案例；省略案例选择参数时运行全部案例。
-- **提示词**：[21 对中英文文件](prompts/)中，每次运行使用五份角色模板和一份[故障类型指南](prompts/fault_kinds.md)。中文模板为 `*_runtime.md`，英文模板为 `*_runtime_EN.md`。批次目录中的 `prompt_snapshot/` 保存本次使用的六份文件。
-- **配置**：在[运行设置](configs/settings.py)中调整调查参数。配置三个密钥并去掉 `--primary-only` 可启用备用接口。第一个备用接口是第三方服务 `pool1.alphaai.cyou`，启用前请核对[模型服务配置](configs/llm_config.py)。
-- **复查**：`phase4_output/evidence_replay.json` 记录每条引用查询的重放结果。[离线评测](evaluation/)读取各案例的 `label.json`、`causal_graph.json` 和 `injection.json`。
-
-将 `RUN` 换成实际批次名。续跑时沿用原来的执行入口、数据目录、提示词语言和接口配置。
-
-```bash
-python run.py --primary-only --run-dir result/RUN --resume
-python -m evaluation result/RUN
-```
-
-</details>
-
-## English
+## Case study
 
 ### Where did 1,659.8 milliseconds go?
 
-In the Hotel Reservation incident in Figure 6 of our paper, latency on `/hotels` rose from 7.24 ms to 1,723.9 ms. The error rate stayed at zero. Three services emerged as possible origins: `geo`, `search`, and `otel-collector`.
+In the Hotel Reservation incident in §4.7, `/hotels` latency rose from **7.24 ms to 1,723.9 ms** while the error rate stayed at zero. Seed proposed three candidates: `geo`, `search`, and `otel-collector`.
 
-The agents examined **65 matched pairs of client and server spans**. On average, `search` waited **1,659.8 ms** for `geo`, while the handler in `geo` ran for just **0.155 ms**.
+1. **Check the request path.** L2 found no calls involving `otel-collector` in either time window. Its processor usage peaked three minutes after the slowdown began. The investigation turned back to `geo`.
+2. **Separate waiting from processing.** The agents matched 65 calls to their server-side traces. The mean wait at `search` was **1,659.8 ms**, yet the mean processing time at `geo` was just **0.155 ms**.
+3. **Locate the delay.** Synthesis asked Meta to revisit the timestamps. The median gap between the call from `search` and the start of processing at `geo` had grown from 0.18 ms to **1,638.7 ms**. Most of the extra time elapsed before the handler started, pointing to **network delay at `geo`**.
 
-Comparing traces with log timestamps revealed where the time went: the median gap between the call from `search` and the start of processing in `geo` had grown from 0.18 ms to 1,638.7 ms.
+[![Ten steps in the Hotel Reservation investigation. A timing review connects two partial paths and identifies network delay at geo.](assets/hotel-reservation.png)](assets/hotel-reservation.png)
 
-HierarchicalRCA diagnosed **network delay at `geo`** and joined two independently investigated hops to trace the delay back to the user:
+*Figure 6. Synthesis joins the hop from investigation `S01-C01` with the hop from `S02-C01`. Together they explain the full delay path.*
 
 ```text
 Service calls    frontend ──→ search ──→ geo
 Fault impact     frontend ←── search ←── geo
+Root cause                               geo (network_delay)
 ```
 
-### How the five roles reconstruct a propagation graph
+## Results
 
-The [architecture figure](assets/architecture.png) illustrates a second incident. A payment service slows down, frontend requests time out, and background jobs stall. Do both symptoms share an origin? Which services carried the delay?
+We evaluated **455 incidents** from Train Ticket (275), OpenTelemetry Demo (32), and Hotel Reservation (148). Of these, **437** include annotated cross-service propagation.
 
-| Role | Investigation |
-| --- | --- |
-| [Seed · Find candidate origins](agents/seed.py) | Compare metrics, traces, and logs across normal and incident windows. Separate local processing time from time spent waiting on dependencies, then propose origins and record symptoms. |
-| [L1 · Explore paths](agents/l1.py) | Investigate candidates in parallel. While tracing `payment → checkout → frontend`, keep the lead toward `worker` in a [queue of open branches](agents/l1_frontier.py). |
-| [L2 · Audit each hop](agents/l2.py) | Independently assess the service, fault type, and direction of each hop in a specific path revision. Did the extra wait at `checkout` coincide with the time `payment` spent processing the request? |
-| [Meta · Direct follow-ups](agents/meta.py) | Compare reviewed paths with the observed symptoms. Once the frontend timeout is explained, ask whether the stalled jobs were also waiting on `payment`. |
-| [Synthesis · Assemble the diagnosis](agents/synthesis.py) | Draw on the complete revision and review history. Merge supported branches while preserving intermediate services such as `checkout`. |
+**How often do we get the cause and the graph right together?** We introduced **Root-Gated Node F1** and **Root-Gated Edge F1** to answer this question. F1 balances precision and recall for the predicted services or directed edges. Each incident earns its graph score only when the complete set of root services and fault types is correct. Otherwise it earns zero. We average over all 437 cascading incidents.
 
-**One diagnosis explains both paths:** `payment → checkout → frontend` and `payment → worker`. Before export, the [evidence checker](contracts/output_contract.py) replays the cited SQL queries and checks that they return observations. Readers can trace each edge back to the metric or trace records that support it.
-
-### Results from the paper
-
-We evaluated HierarchicalRCA on **455 OpenRCA 2.0 incidents** across Train Ticket, OTel Demo, and Hotel Reservation. **437 incidents** include annotated cross-service propagation.
-
-We introduced **Root-Gated Node F1 and Root-Gated Edge F1** to measure whether a method gets the diagnosis and propagation graph right **on the same incident**. F1 balances precision and recall. Each incident earns its node or directed-edge F1 score when the full set of root services and fault types is correct, and zero otherwise. We average over all 437 propagation incidents.
-
-Across all four language models in Table 4, HierarchicalRCA led both general-purpose agents on exact match and both root-gated scores. Results with **DeepSeek 4.1 Flash**:
+**DeepSeek 4.1 Flash (Table 4).** Compared with adapted Claude Code, the stronger of the two baselines on these metrics, HierarchicalRCA gained **18.68 percentage points** in root-cause exact match and **11.62 points** in Root-Gated Edge F1.
 
 | Method | Root-cause exact match | Root-Gated Node F1 | Root-Gated Edge F1 |
-| --- | ---: | ---: | ---: |
+| :--- | ---: | ---: | ---: |
 | Deep Research | 26.59% | 23.64% | 21.14% |
 | Claude Code (adapted) | 29.23% | 26.46% | 26.11% |
 | **HierarchicalRCA** | **47.91%** | **41.78%** | **37.73%** |
 
-Table 6 isolates two design choices on GLM-5.3-Flash:
+**Which design choices matter?** In the GLM-5.3-Flash experiments (Table 6), the agents recovered every outgoing edge at **99 of 347** branch points, up from **23** without branch tracking and follow-up. Independent L2 review reduced the direction error rate from **8.37% to 4.25%**.
 
-- **Tracking open branches and following up** helped the agents recover every outgoing edge at **99 of 347** branch points, up from 23 without this mechanism.
-- **Independent L2 review** nearly halved the direction error rate, from 8.37% to **4.25%**.
+<details>
+<summary><strong>HierarchicalRCA across all four language models · Table 4</strong></summary>
 
-### Quickstart
+| Language model | Root-cause exact match | Root-cause F1 | Root-Gated Node F1 | Root-Gated Edge F1 |
+| :--- | ---: | ---: | ---: | ---: |
+| DeepSeek 4.1 Flash | 47.91% | 51.76% | 41.78% | 37.73% |
+| MiniMax-M3.1-Flash | 36.26% | 40.86% | 30.04% | 26.14% |
+| MiniMax-M3 | 38.46% | 42.27% | 32.27% | 26.76% |
+| GLM-5.3-Flash | 38.02% | 42.42% | 32.45% | 28.13% |
 
-Run these commands from the repository root with Python 3.11 or later.
+</details>
 
-**Try the investigation without an API key.** The [built-in incident](tests/test_engine_parity.py) uses scripted model replies. Both engines read telemetry, review the path, return to Meta for a second look, and replay the evidence queries.
+<details>
+<summary><strong>Which investigations contributed to the final answers? · Figure 7</strong></summary>
+
+[![Flow of 1,736 investigation chains across 455 MiniMax-M3 incidents, including independent reviews, follow-ups, and selection for synthesis.](assets/investigation-histories.png)](assets/investigation-histories.png)
+
+On MiniMax-M3, Synthesis drew on **731 of 1,736** investigated chains: 328 that received targeted follow-up and 403 that did not. It returned to Meta 28 times across 27 incidents. We count each chain once across all its revisions.
+
+</details>
+
+## Quickstart
+
+Use **Python 3.11 or later** and run the commands from the repository root.
+
+### Try both engines without an API key
+
+The [built-in incident](tests/test_engine_parity.py) uses a small, temporary telemetry dataset and scripted model replies. The LangGraph requirements include the native Python dependencies.
 
 ```bash
 python -m pip install -r hrca_graph/requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-**Run an OpenRCA 2.0 incident.** Place the [dataset](https://huggingface.co/datasets/anon-ops/ops-lite) in `../OpenRCA_v2_dataset/`. Set `RCA_MINIMAX_API_KEY` in your environment or a private `.env` file based on [.env.example](.env.example).
+**Expected outcome:** the tests finish with `OK`. In the example, `search` calls `rate`, but a network delay at `rate` affects `search`. Both engines must agree on the root cause, the edge `rate → search`, and the evidence queries. The test exercises one return from Synthesis to Meta. To save a run for inspection, use the live example below.
 
-Choose either engine. Both use the same five agent roles, [telemetry tools](tools/), and [output checks](contracts/).
+### Run an OpenRCA 2.0 incident
+
+1. Place the [OpenRCA 2.0 dataset](https://huggingface.co/datasets/anon-ops/ops-lite) at `../OpenRCA_v2_dataset/`, or set `--dataset-root` to the directory **containing** `cases/`.
+2. Set `RCA_MINIMAX_API_KEY` in the environment or in a private `.env` file using [.env.example](.env.example).
+3. Choose one engine below. Both commands send telemetry samples from one incident to the primary MiniMax endpoint and may incur charges. They select the English prompts explicitly. Omit `--prompt-language en` to use the original Chinese prompts.
+
+**Native Python** — follow the investigation, review, and synthesis loop in [workflow.py](workflow.py).
 
 ```bash
-# Native Python: follow the investigation in workflow.py
 python -m pip install -r requirements.txt
 python run.py --primary-only --limit 1 --prompt-language en
+```
 
-# LangGraph: explore the case and agent-turn graphs
+**LangGraph** — follow the [case graph](hrca_graph/graph.py) through investigation, Meta review, and synthesis. The [turn graph](hrca_graph/turns.py) receives native tool calls, [validates their arguments](hrca_graph/protocol.py), and returns results by call ID.
+
+```bash
 python -m pip install -r hrca_graph/requirements.txt
 python -m hrca_graph --primary-only --limit 1 --prompt-language en
 ```
 
-These commands send telemetry samples from the first incident to the primary MiniMax endpoint. Live requests may incur charges. Omit `--prompt-language en` for the original Chinese templates. In the LangGraph engine, the [case graph](hrca_graph/graph.py) coordinates follow-ups, while the [turn graph](hrca_graph/turns.py) handles native function calls, [validates arguments](hrca_graph/protocol.py), and returns evidence by call ID.
-
-**Inspect the diagnosis.** Start at `result/<run>/summary.json` and open a case directory. Read `agent_answer.json` for the queries behind each finding and `prediction.json` for the services, directed edges, and selected chains. Explore `stages/` to follow each path revision, independent review, and follow-up.
+Both engines share the [five agent roles](agents/), [telemetry tools](tools/), and [output checks](contracts/).
 
 <details>
-<summary>Dataset layout, prompts, resuming a run, and offline evaluation</summary>
+<summary><strong>Dataset layout, case selection, and configuration</strong></summary>
 
-- **Data.** Each `cases/<case>/` directory contains ten Parquet files. Pair each prefix (`normal_`, `abnormal_`) with `metrics`, `metrics_sum`, `metrics_histogram`, `traces`, and `logs`, for example `abnormal_traces.parquet`. Set `--dataset-root` to the parent of `cases/`. Repeat `--case` to select cases by name, or omit the case selectors to run the full dataset.
-- **Prompts.** The [prompt library](prompts/) contains 21 Chinese–English pairs. Each run uses five role templates (`*_runtime.md` or `*_runtime_EN.md`) and a [fault-type guide](prompts/fault_kinds_EN.md). The run directory stores all six files in `prompt_snapshot/`.
-- **Configuration.** Adjust the [investigation settings](configs/settings.py) or [model endpoints](configs/llm_config.py). Configuring all three keys and omitting `--primary-only` enables failover. The first fallback sends requests to a third party, `pool1.alphaai.cyou`.
-- **Evidence and evaluation.** Inspect query outcomes in `phase4_output/evidence_replay.json`. [Offline evaluation](evaluation/) uses each incident’s `label.json`, `causal_graph.json`, and `injection.json`.
+- Each `cases/<case>/` contains ten Parquet files. Combine each prefix (`normal_` and `abnormal_`) with `metrics`, `metrics_sum`, `metrics_histogram`, `traces`, and `logs`. For example, [trace comparisons](tools/trace_graph.py) use `normal_traces.parquet` and `abnormal_traces.parquet`.
+- Replace `--limit 1` with `--case NAME` to select an incident. Repeat `--case` for more incidents or omit both selectors for the full dataset. See the [command-line options](runtime/cli.py).
+- The [prompt library](prompts/) contains 21 Chinese–English pairs. Each run uses five role templates (`*_runtime.md` or `*_runtime_EN.md`) and a [fault-type guide](prompts/fault_kinds_EN.md). The run directory stores all six in `prompt_snapshot/`.
+- See [investigation settings](configs/settings.py) and [model endpoints](configs/llm_config.py). Configuring all three keys and omitting `--primary-only` enables failover. The first fallback routes requests to a third party, `pool1.alphaai.cyou`.
 
-Replace `RUN` with your run directory name. Use the same engine, dataset, language, and provider options when resuming.
+</details>
+
+## Inspect a run
+
+Open `result/<run>/summary.json` to choose an incident. In `result/<run>/<case>/`, start with a reported edge and follow it back to the observations.
+
+| Question | File | What to look for |
+| :--- | :--- | :--- |
+| What failed and where did the impact travel? | `prediction.json` | `root_causes`, `service_nodes`, `service_edges`, and `selected_chains` |
+| What supports each finding? | `agent_answer.json` | The evidence type and SQL query for each root and directed edge |
+| Which path supplied the edge? | `stages/synthesis/decision.json` | `source_chain_id`, `source_revision`, and `evidence_refs` |
+| Did the query retrieve data? | `phase4_output/evidence_replay.json` | The query and its `has_rows` flag, indexed by evidence reference |
+
+For example, chain `S01-C01` at revision `2` maps to `stages/l1/S01-C01/v002.json`. Compare that snapshot with the reviews in `stages/l2/S01-C01/` and the incident-wide assessment in `stages/meta/conclusion.json`. If Synthesis requested a second look, the first follow-up assessment is in `stages/meta/recovery_01/conclusion.json`.
+
+### Evaluate saved predictions or resume a batch
+
+Replace `RUN` with the run directory name. The [offline evaluator](evaluation/__main__.py) reads `label.json`, `causal_graph.json`, and `injection.json` from the dataset and writes a Markdown report in the run directory.
 
 ```bash
-python run.py --primary-only --prompt-language en --run-dir result/RUN --resume
 python -m evaluation result/RUN
 ```
 
-</details>
+To resume an interrupted batch, use the same engine, dataset, language, and provider settings. The [batch runner](runtime/batch.py) reruns unfinished incidents. For the native Python example:
+
+```bash
+python run.py --primary-only --prompt-language en --run-dir result/RUN --resume
+```
